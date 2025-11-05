@@ -7,7 +7,18 @@ import {Button, Card, CardBody, Input, Tooltip, Chip, Progress, Textarea, Switch
 type DeriveResult = {
   valid: boolean;
   address?: string;
+  ethereum?: string;
+  tron?: string;
+  bitcoin?: string;
   message?: string;
+};
+
+type NetworkTransactionInfo = {
+  network: string;
+  has_transactions: boolean;
+  transaction_count?: number;
+  balance?: string;
+  recent_transactions?: any[];
 };
 
 function permCount(n: number): number {
@@ -29,7 +40,7 @@ async function tryDerive(words: string[], passphrase: string): Promise<DeriveRes
   const backendUrl = process.env.NEXT_PUBLIC_BACKEND_URL || "http://127.0.0.1:8081";
   
   try {
-    const response = await fetch(`${backendUrl}/derive`, {
+    const response = await fetch(`${backendUrl}/derive-all`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -43,12 +54,41 @@ async function tryDerive(words: string[], passphrase: string): Promise<DeriveRes
 
     const data = await response.json();
     if (data.valid_mnemonic) {
-      return { valid: true, address: data.address || "" };
+      return { 
+        valid: true, 
+        address: data.ethereum || "", 
+        ethereum: data.ethereum || "",
+        tron: data.tron || "",
+        bitcoin: data.bitcoin || ""
+      };
     } else {
-      return { valid: false, message: data.message || "نامعتبر" };
+      return { valid: false, message: data.message || "Invalid" };
     }
   } catch (e: any) {
-    return { valid: false, message: e?.message || "خطا در ارتباط با بک‌اند" };
+    return { valid: false, message: e?.message || "Error connecting to backend" };
+  }
+}
+
+async function checkTransactions(ethereum?: string, tron?: string, bitcoin?: string): Promise<{
+  ethereum?: NetworkTransactionInfo;
+  tron?: NetworkTransactionInfo;
+  bitcoin?: NetworkTransactionInfo;
+}> {
+  const backendUrl = process.env.NEXT_PUBLIC_BACKEND_URL || "http://127.0.0.1:8081";
+  
+  try {
+    const response = await fetch(`${backendUrl}/check-transactions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        ethereum_address: ethereum || null,
+        tron_address: tron || null,
+        bitcoin_address: bitcoin || null
+      })
+    });
+    return await response.json();
+  } catch (e: any) {
+    return {};
   }
 }
 
@@ -61,7 +101,18 @@ export default function Page() {
   const [status, setStatus] = useState<string>("Ready");
   const [busy, setBusy] = useState<boolean>(false);
   const [pasteText, setPasteText] = useState<string>("");
-  const [validResults, setValidResults] = useState<{ order: string[]; address: string; balance?: string; txCount?: number; transactions?: any[] }[]>([]);
+  const [validResults, setValidResults] = useState<{ 
+    order: string[]; 
+    address: string; 
+    ethereum?: string;
+    tron?: string;
+    bitcoin?: string;
+    networks?: {
+      ethereum?: NetworkTransactionInfo;
+      tron?: NetworkTransactionInfo;
+      bitcoin?: NetworkTransactionInfo;
+    };
+  }[]>([]);
   const [stopFlag, setStopFlag] = useState<boolean>(false);
   const [onChainEnabled, setOnChainEnabled] = useState<boolean>(true);
   const [filterType, setFilterType] = useState<"all" | "withTx" | "withoutTx">("all");
@@ -90,8 +141,22 @@ export default function Page() {
   
   const filteredResults = useMemo(() => {
     if (filterType === "all") return validResults;
-    if (filterType === "withTx") return validResults.filter(r => r.transactions && r.transactions.length > 0);
-    return validResults.filter(r => !r.transactions || r.transactions.length === 0);
+    if (filterType === "withTx") {
+      return validResults.filter(r => {
+        // Check if any network has transactions (explicitly true)
+        const ethHasTx = r.networks?.ethereum?.has_transactions === true;
+        const tronHasTx = r.networks?.tron?.has_transactions === true;
+        const btcHasTx = r.networks?.bitcoin?.has_transactions === true;
+        return ethHasTx || tronHasTx || btcHasTx;
+      });
+    }
+    return validResults.filter(r => {
+      // Check if no network has transactions
+      const ethHasTx = r.networks?.ethereum?.has_transactions === true;
+      const tronHasTx = r.networks?.tron?.has_transactions === true;
+      const btcHasTx = r.networks?.bitcoin?.has_transactions === true;
+      return !ethHasTx && !tronHasTx && !btcHasTx;
+    });
   }, [validResults, filterType]);
 
   const handleChangeWord = (idx: number, val: string) => {
@@ -232,21 +297,29 @@ export default function Page() {
       tried++;
       const resp = await tryDerive(order, passphrase);
       if (resp.valid) {
-        const addr = resp.address || "";
+        const ethAddr = resp.ethereum || "";
+        const tronAddr = resp.tron || "";
+        const bitcoinAddr = resp.bitcoin || "";
         setValidResults(prev => {
-          const next = [...prev, { order, address: addr }];
+          const next = [...prev, { 
+            order, 
+            address: ethAddr,
+            ethereum: ethAddr,
+            tron: tronAddr,
+            bitcoin: bitcoinAddr
+          }];
           setStatus(`(${next.length}) valid so far; attempts: ${tried.toLocaleString()}`);
           return next;
         });
-        if (onChainEnabled && addr) {
+        if (onChainEnabled && (ethAddr || tronAddr || bitcoinAddr)) {
           (async () => {
             try {
-              const [bal, nonce, txs] = await Promise.all([
-                provider.getBalance(addr),
-                provider.getTransactionCount(addr),
-                fetchTransactions(addr)
-              ]);
-              setValidResults(prev => prev.map(r => r.address === addr ? { ...r, balance: formatEther(bal), txCount: nonce, transactions: txs } : r));
+              const txData = await checkTransactions(ethAddr, tronAddr, bitcoinAddr);
+              setValidResults(prev => prev.map(r => 
+                r.ethereum === ethAddr && r.tron === tronAddr && r.bitcoin === bitcoinAddr
+                  ? { ...r, networks: txData }
+                  : r
+              ));
             } catch (_e) {}
           })();
         }
@@ -468,53 +541,84 @@ export default function Page() {
                       </Button>
                     </div>
                   </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
                     {filteredResults.map((r, idx) => {
-                      const hasTxns = r.transactions && r.transactions.length > 0;
-                      const originalIndex = validResults.findIndex(vr => vr.address === r.address && vr.order.join("") === r.order.join(""));
+                      const ethHasTx = r.networks?.ethereum?.has_transactions === true;
+                      const tronHasTx = r.networks?.tron?.has_transactions === true;
+                      const btcHasTx = r.networks?.bitcoin?.has_transactions === true;
+                      const hasAnyTx = ethHasTx || tronHasTx || btcHasTx;
+                      const originalIndex = validResults.findIndex(vr => 
+                        vr.ethereum === r.ethereum && vr.tron === r.tron && vr.bitcoin === r.bitcoin && vr.order.join("") === r.order.join("")
+                      );
                       return (
-                        <Card key={`${r.address}-${originalIndex}`} className={hasTxns ? "bg-black border-2 border-white" : "glass-card"} shadow="none">
-                          <CardBody className={`p-3 flex flex-col gap-2 ${hasTxns ? "text-white" : ""}`}>
-                            <div className={`text-xs opacity-80 ${hasTxns ? "text-white" : ""}`}>Result #{originalIndex + 1}</div>
-                            <div className={`text-xs font-semibold ${hasTxns ? "text-white" : ""}`}>Address:</div>
-                            <code dir="ltr" className={`text-xs font-mono break-all ${hasTxns ? "text-white" : ""}`}>{r.address}</code>
-                            {(r.balance !== undefined || r.txCount !== undefined) && (
-                              <div className="grid grid-cols-2 gap-2 text-xs mt-1">
-                                <div className={`p-2 rounded border ${hasTxns ? "bg-gray-900 border-gray-700" : "bg-gray-100 border-gray-300"}`}>
-                                  <div className={`opacity-80 ${hasTxns ? "text-gray-300" : "text-gray-600"}`}>Balance (ETH)</div>
-                                  <div className={`font-mono ${hasTxns ? "text-white" : "text-black"}`}>{r.balance ?? "…"}</div>
-                                </div>
-                                <div className={`p-2 rounded border ${hasTxns ? "bg-gray-900 border-gray-700" : "bg-gray-100 border-gray-300"}`}>
-                                  <div className={`opacity-80 ${hasTxns ? "text-gray-300" : "text-gray-600"}`}>Tx Count</div>
-                                  <div className={`font-mono ${hasTxns ? "text-white" : "text-black"}`}>{r.txCount ?? "…"}</div>
-                                </div>
-                              </div>
-                            )}
-                            {hasTxns && r.transactions && (
+                        <Card key={`${r.ethereum}-${originalIndex}`} className={hasAnyTx ? "bg-black border-2 border-white" : "glass-card"} shadow="none">
+                          <CardBody className={`p-3 flex flex-col gap-2 ${hasAnyTx ? "text-white" : ""}`}>
+                            <div className={`text-xs opacity-80 ${hasAnyTx ? "text-white" : ""}`}>Result #{originalIndex + 1}</div>
+                            
+                            {/* Ethereum */}
+                            {r.ethereum && (
                               <div className="mt-2">
-                                <div className="text-xs font-semibold mb-1 text-white">Recent Transactions:</div>
-                                <div className="space-y-1 max-h-32 overflow-y-auto">
-                                  {r.transactions.map((tx: any, txIdx: number) => (
-                                    <div key={txIdx} className="p-2 bg-gray-900 rounded border border-gray-700 text-xs">
-                                      <div className="flex justify-between">
-                                        <span className="font-mono text-[10px] text-white">{tx.hash?.slice(0, 10)}...{tx.hash?.slice(-8)}</span>
-                                        <span className="text-gray-400">{new Date(parseInt(tx.timeStamp) * 1000).toLocaleDateString()}</span>
-                                      </div>
-                                      <div className="mt-1 text-gray-300">
-                                        From: <span className="font-mono text-[10px]">{tx.from?.slice(0, 6)}...{tx.from?.slice(-4)}</span>
-                                      </div>
-                                      <div className="text-gray-300">
-                                        Value: <span className="font-semibold text-white">{parseFloat(formatEther(tx.value || "0")).toFixed(6)} ETH</span>
-                                      </div>
+                                <div className={`text-xs font-semibold mb-1 ${hasAnyTx ? "text-white" : ""}`}>Ethereum:</div>
+                                <code dir="ltr" className={`text-xs font-mono break-all ${hasAnyTx ? "text-white" : ""}`}>{r.ethereum}</code>
+                                {r.networks?.ethereum && (
+                                  <div className="grid grid-cols-2 gap-1 text-xs mt-1">
+                                    <div className={`p-1 rounded border ${hasAnyTx ? "bg-gray-900 border-gray-700" : "bg-gray-100 border-gray-300"}`}>
+                                      <div className={`opacity-80 ${hasAnyTx ? "text-gray-300" : "text-gray-600"}`}>Balance</div>
+                                      <div className={`font-mono text-[10px] ${hasAnyTx ? "text-white" : "text-black"}`}>{parseFloat(r.networks.ethereum.balance || "0").toFixed(4)} ETH</div>
                                     </div>
-                                  ))}
-                                </div>
+                                    <div className={`p-1 rounded border ${hasAnyTx ? "bg-gray-900 border-gray-700" : "bg-gray-100 border-gray-300"}`}>
+                                      <div className={`opacity-80 ${hasAnyTx ? "text-gray-300" : "text-gray-600"}`}>Txns</div>
+                                      <div className={`font-mono text-[10px] ${hasAnyTx ? "text-white" : "text-black"}`}>{r.networks.ethereum.transaction_count || 0}</div>
+                                    </div>
+                                  </div>
+                                )}
                               </div>
                             )}
-                            <div className={`text-xs mt-1 font-semibold ${hasTxns ? "text-white" : ""}`}>Words:</div>
+                            
+                            {/* Tron */}
+                            {r.tron && (
+                              <div className="mt-2">
+                                <div className={`text-xs font-semibold mb-1 ${hasAnyTx ? "text-white" : ""}`}>Tron:</div>
+                                <code dir="ltr" className={`text-xs font-mono break-all ${hasAnyTx ? "text-white" : ""}`}>{r.tron}</code>
+                                {r.networks?.tron && (
+                                  <div className="grid grid-cols-2 gap-1 text-xs mt-1">
+                                    <div className={`p-1 rounded border ${hasAnyTx ? "bg-gray-900 border-gray-700" : "bg-gray-100 border-gray-300"}`}>
+                                      <div className={`opacity-80 ${hasAnyTx ? "text-gray-300" : "text-gray-600"}`}>Balance</div>
+                                      <div className={`font-mono text-[10px] ${hasAnyTx ? "text-white" : "text-black"}`}>{parseFloat(r.networks.tron.balance || "0").toFixed(4)} TRX</div>
+                                    </div>
+                                    <div className={`p-1 rounded border ${hasAnyTx ? "bg-gray-900 border-gray-700" : "bg-gray-100 border-gray-300"}`}>
+                                      <div className={`opacity-80 ${hasAnyTx ? "text-gray-300" : "text-gray-600"}`}>Txns</div>
+                                      <div className={`font-mono text-[10px] ${hasAnyTx ? "text-white" : "text-black"}`}>{r.networks.tron.transaction_count || 0}</div>
+                                    </div>
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                            
+                            {/* Bitcoin */}
+                            {r.bitcoin && (
+                              <div className="mt-2">
+                                <div className={`text-xs font-semibold mb-1 ${hasAnyTx ? "text-white" : ""}`}>Bitcoin:</div>
+                                <code dir="ltr" className={`text-xs font-mono break-all ${hasAnyTx ? "text-white" : ""}`}>{r.bitcoin}</code>
+                                {r.networks?.bitcoin && (
+                                  <div className="grid grid-cols-2 gap-1 text-xs mt-1">
+                                    <div className={`p-1 rounded border ${hasAnyTx ? "bg-gray-900 border-gray-700" : "bg-gray-100 border-gray-300"}`}>
+                                      <div className={`opacity-80 ${hasAnyTx ? "text-gray-300" : "text-gray-600"}`}>Balance</div>
+                                      <div className={`font-mono text-[10px] ${hasAnyTx ? "text-white" : "text-black"}`}>{parseFloat(r.networks.bitcoin.balance || "0").toFixed(6)} BTC</div>
+                                    </div>
+                                    <div className={`p-1 rounded border ${hasAnyTx ? "bg-gray-900 border-gray-700" : "bg-gray-100 border-gray-300"}`}>
+                                      <div className={`opacity-80 ${hasAnyTx ? "text-gray-300" : "text-gray-600"}`}>Txns</div>
+                                      <div className={`font-mono text-[10px] ${hasAnyTx ? "text-white" : "text-black"}`}>{r.networks.bitcoin.transaction_count || 0}</div>
+                                    </div>
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                            
+                            <div className={`text-xs mt-2 font-semibold ${hasAnyTx ? "text-white" : ""}`}>Words:</div>
                             <div className="flex flex-wrap gap-1" dir="ltr">
                               {r.order.map((w, i) => (
-                                <Chip key={i} size="sm" variant="flat" className={`text-[11px] ${hasTxns ? "bg-gray-800 text-white border-gray-700" : ""}`} dir="ltr">{i + 1}:{w}</Chip>
+                                <Chip key={i} size="sm" variant="flat" className={`text-[11px] ${hasAnyTx ? "bg-gray-800 text-white border-gray-700" : ""}`} dir="ltr">{i + 1}:{w}</Chip>
                               ))}
                             </div>
                           </CardBody>
