@@ -1,7 +1,7 @@
 "use client";
 
 import { useMemo, useState } from "react";
-import { Mnemonic, HDNodeWallet, JsonRpcProvider, formatEther } from "ethers";
+import { Mnemonic, randomBytes } from "ethers";
 import {Button, Card, CardBody, Input, Tooltip, Chip, Progress, Textarea, Switch} from "@nextui-org/react";
 
 type DeriveResult = {
@@ -30,6 +30,42 @@ function permCount(n: number): number {
 function sanitizeWords(ws: string[]): string[] {
   return ws.map(w => w.trim().toLowerCase()).filter(w => w.length > 0);
 }
+
+function getRandomSubset(source: string[], count: number): string[] {
+  const pool = [...source];
+  for (let i = pool.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [pool[i], pool[j]] = [pool[j], pool[i]];
+  }
+  return pool.slice(0, count);
+}
+
+const COMMON_WORDS_PRESET: string[] = [
+  "abandon",
+  "ability",
+  "able",
+  "about",
+  "above",
+  "absent",
+  "absorb",
+  "abstract",
+  "absurd",
+  "abuse",
+  "access",
+  "accident",
+  "account",
+  "accuse",
+  "achieve",
+  "acid",
+  "acoustic",
+  "acquire",
+  "across",
+  "act",
+  "action",
+  "actor",
+  "actress",
+  "actual"
+];
 
 async function tryDerive(words: string[], passphrase: string): Promise<DeriveResult> {
   const all = sanitizeWords(words);
@@ -116,8 +152,6 @@ export default function Page() {
   const [stopFlag, setStopFlag] = useState<boolean>(false);
   const [onChainEnabled, setOnChainEnabled] = useState<boolean>(true);
   const [filterType, setFilterType] = useState<"all" | "withTx" | "withoutTx">("all");
-  const rpcUrl = process.env.NEXT_PUBLIC_ETH_RPC || "https://cloudflare-eth.com";
-  const provider = useMemo(() => new JsonRpcProvider(rpcUrl), [rpcUrl]);
   
   async function fetchTransactions(address: string): Promise<any[]> {
     try {
@@ -207,17 +241,35 @@ export default function Page() {
     }
   };
 
-  const applyDefault12 = () => {
-    const wallet = HDNodeWallet.createRandom();
-    const mnemonic = wallet.mnemonic;
-    if (mnemonic) {
+  const applyRandomWords = () => {
+    try {
+      const count = wordCount;
+      if (![12, 15, 18, 21, 24].includes(count)) {
+        setStatus("❌ Word count must be 12/15/18/21/24");
+        return;
+      }
+      const entropyBytes = (count / 3) * 4; // 16,20,24,28,32 bytes
+      const entropy = randomBytes(entropyBytes);
+      const mnemonic = Mnemonic.fromEntropy(entropy);
       const words = mnemonic.phrase.split(" ");
-      changeWordCount(words.length);
       setWords(words);
+      setLocks(Array(count).fill(false));
       setStatus(`✨ ${words.length} valid random words generated`);
-    } else {
+    } catch (_e) {
       setStatus("❌ Error generating words");
     }
+  };
+
+  const applyCommonWords = () => {
+    const count = wordCount;
+    if (COMMON_WORDS_PRESET.length < count) {
+      setStatus("❌ Not enough common words in preset");
+      return;
+    }
+    const subset = getRandomSubset(COMMON_WORDS_PRESET, count);
+    setWords(subset);
+    setLocks(Array(count).fill(false));
+    setStatus(`⭐ ${count} common words applied`);
   };
 
   async function checkCurrentOrder() {
@@ -431,8 +483,13 @@ export default function Page() {
                     ✓ Apply
                   </Button>
                   <Tooltip content="Generate random valid seed">
-                    <Button variant="flat" size="sm" onPress={applyDefault12} className="text-xs">
+                    <Button variant="flat" size="sm" onPress={applyRandomWords} className="text-xs">
                       🎲 Generate
+                    </Button>
+                  </Tooltip>
+                  <Tooltip content="Use a preset of common words">
+                    <Button variant="flat" size="sm" onPress={applyCommonWords} className="text-xs">
+                      ⭐ Common
                     </Button>
                   </Tooltip>
                 </div>
