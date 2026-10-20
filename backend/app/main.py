@@ -3,6 +3,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from typing import List, Optional, Dict, Any
 import logging
+import asyncio
 import httpx
 import hashlib
 
@@ -29,7 +30,7 @@ app.add_middleware(	CORSMiddleware,
 
 
 class DeriveRequest(BaseModel):
-	words: List[str] = Field(..., min_items=12, max_items=24, description="Mnemonic words in order")
+	words: List[str] = Field(..., min_length=12, max_length=24, description="Mnemonic words in order")
 	passphrase: Optional[str] = Field(default="", description="Optional BIP39 passphrase")
 	account_index: int = 0
 	change: int = 0
@@ -69,6 +70,73 @@ class CheckTransactionsResponse(BaseModel):
 @app.get("/health")
 async def health():
 	return {"status": "ok"}
+
+
+class NetworkLink(BaseModel):
+	network: str
+	ok: bool
+	detail: str
+
+
+class NetworkStatusResponse(BaseModel):
+	ethereum: NetworkLink
+	tron: NetworkLink
+	bitcoin: NetworkLink
+
+
+async def probe_network(client: httpx.AsyncClient, network: str, url: str, accept) -> NetworkLink:
+	try:
+		response = await client.get(url)
+		response.raise_for_status()
+		if accept(response):
+			return NetworkLink(network=network, ok=True, detail="Connected")
+		return NetworkLink(network=network, ok=False, detail="Reached the service, but the response was not usable")
+	except Exception as e:
+		logger.warning(f"❌ {network} link: {e}")
+		return NetworkLink(network=network, ok=False, detail="Not reachable")
+
+
+@app.get("/network-status", response_model=NetworkStatusResponse)
+async def network_status():
+	etherscan_key = "YourApiKeyToken"
+
+	async def probe_ethereum(client: httpx.AsyncClient) -> NetworkLink:
+		url = f"https://api.etherscan.io/v2/api?chainid=1&module=proxy&action=eth_blockNumber&apikey={etherscan_key}"
+		try:
+			response = await client.get(url)
+			response.raise_for_status()
+			data = response.json()
+			if str(data.get("result", "")).startswith("0x"):
+				return NetworkLink(network="ethereum", ok=True, detail="Connected")
+			message = str(data.get("result") or data.get("message") or "Unexpected response")
+			return NetworkLink(network="ethereum", ok=True, detail=f"Reached Etherscan. {message}")
+		except Exception as e:
+			logger.warning(f"❌ ethereum link: {e}")
+			return NetworkLink(network="ethereum", ok=False, detail="Not reachable")
+
+	async with httpx.AsyncClient(timeout=6.0, follow_redirects=True) as client:
+		ethereum, tron, bitcoin = await asyncio.gather(
+			probe_ethereum(client),
+			probe_network(
+				client,
+				"tron",
+				"https://apilist.tronscanapi.com/api/block?start=0&limit=1",
+				lambda response: response.status_code == 200 and bool(response.content),
+			),
+			probe_network(
+				client,
+				"bitcoin",
+				"https://blockstream.info/api/blocks/tip/height",
+				lambda response: response.text.strip().isdigit(),
+			),
+		)
+	logger.info(
+		"🌐 network status | ethereum=%s tron=%s bitcoin=%s",
+		"up" if ethereum.ok else "down",
+		"up" if tron.ok else "down",
+		"up" if bitcoin.ok else "down",
+	)
+	return NetworkStatusResponse(ethereum=ethereum, tron=tron, bitcoin=bitcoin)
 
 
 def base58_encode(data: bytes) -> str:
