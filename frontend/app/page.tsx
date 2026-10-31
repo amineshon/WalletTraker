@@ -9,6 +9,7 @@ type DeriveResult = {
   ethereum?: string;
   tron?: string;
   bitcoin?: string;
+  tonAccounts?: TonAccount[];
   message?: string;
 };
 
@@ -22,6 +23,16 @@ type NetworkStatus = {
   ethereum: NetworkLink;
   tron: NetworkLink;
   bitcoin: NetworkLink;
+  ton: NetworkLink;
+};
+
+type TonAccount = {
+  label: string;
+  address: string;
+  has_transactions?: boolean;
+  transaction_count?: number;
+  balance?: string;
+  tokens?: { symbol: string; balance: string }[];
 };
 
 type NetworkTransactionInfo = {
@@ -29,6 +40,7 @@ type NetworkTransactionInfo = {
   has_transactions: boolean;
   transaction_count?: number;
   balance?: string;
+  tokens?: { symbol: string; balance: string }[];
   recent_transactions?: any[];
 };
 
@@ -44,18 +56,48 @@ type ValidResult = {
     tron?: NetworkTransactionInfo;
     bitcoin?: NetworkTransactionInfo;
   };
+  ton_accounts?: TonAccount[];
 };
 
 const RECENT_LIMIT = 100;
 
-function resultKey(result: Pick<ValidResult, "order" | "ethereum" | "tron" | "bitcoin">): string {
-  return `${result.order.join(" ")}|${result.ethereum || ""}|${result.tron || ""}|${result.bitcoin || ""}`;
+function resultKey(result: Pick<ValidResult, "order" | "ethereum" | "tron" | "bitcoin" | "ton_accounts">): string {
+  const ton = (result.ton_accounts || []).map(account => account.address).join(",");
+  return `${result.order.join(" ")}|${result.ethereum || ""}|${result.tron || ""}|${result.bitcoin || ""}|${ton}`;
 }
 
 function isFunded(result: ValidResult): boolean {
   return hasPositiveBalance(result.networks?.ethereum)
     || hasPositiveBalance(result.networks?.tron)
-    || hasPositiveBalance(result.networks?.bitcoin);
+    || hasPositiveBalance(result.networks?.bitcoin)
+    || (result.ton_accounts || []).some(account => hasPositiveBalance(account));
+}
+
+function activityLines(result: ValidResult): string[] {
+  const lines: string[] = [];
+  const networks: [string, NetworkTransactionInfo | undefined, string, number][] = [
+    ["Ethereum", result.networks?.ethereum, "ETH", 4],
+    ["Tron", result.networks?.tron, "TRX", 4],
+    ["Bitcoin", result.networks?.bitcoin, "BTC", 6]
+  ];
+  for (const [name, info, unit, digits] of networks) {
+    if (info?.has_transactions || hasPositiveBalance(info)) {
+      lines.push(`${name} ${formatAmount(info?.balance, digits)} ${unit} · ${info?.transaction_count || 0} tx`);
+    }
+  }
+  for (const account of result.ton_accounts || []) {
+    if (account.has_transactions || hasPositiveBalance(account)) {
+      lines.push(`${account.label} ${formatAmount(account.balance, 4)} TON · ${account.transaction_count || 0} tx`);
+    }
+  }
+  return lines;
+}
+
+function hasActivity(result: ValidResult): boolean {
+  return result.networks?.ethereum?.has_transactions === true
+    || result.networks?.tron?.has_transactions === true
+    || result.networks?.bitcoin?.has_transactions === true
+    || (result.ton_accounts || []).some(account => account.has_transactions === true);
 }
 
 const WORD_COUNTS = [12, 15, 18, 21, 24];
@@ -70,7 +112,7 @@ function sanitizeWords(ws: string[]): string[] {
   return ws.map(w => w.trim().toLowerCase()).filter(w => w.length > 0);
 }
 
-function hasPositiveBalance(info?: NetworkTransactionInfo): boolean {
+function hasPositiveBalance(info?: { balance?: string }): boolean {
   if (!info?.balance) return false;
   const value = parseFloat(info.balance);
   return Number.isFinite(value) && value > 0;
@@ -103,7 +145,7 @@ async function tryDerive(words: string[], passphrase: string): Promise<DeriveRes
     return { valid: false, message: "Word count must be 12/15/18/21/24" };
   }
 
-  const backendUrl = process.env.NEXT_PUBLIC_BACKEND_URL || "http://127.0.0.1:8081";
+  const backendUrl = process.env.NEXT_PUBLIC_BACKEND_URL || "http://127.0.0.1:8085";
 
   try {
     const response = await fetch(`${backendUrl}/derive-all`, {
@@ -125,7 +167,9 @@ async function tryDerive(words: string[], passphrase: string): Promise<DeriveRes
         address: data.ethereum || "",
         ethereum: data.ethereum || "",
         tron: data.tron || "",
-        bitcoin: data.bitcoin || ""
+        bitcoin: data.bitcoin || "",
+        tonAccounts: data.ton_accounts || [],
+        message: data.message || undefined
       };
     }
     return { valid: false, message: data.message || "Invalid" };
@@ -134,12 +178,13 @@ async function tryDerive(words: string[], passphrase: string): Promise<DeriveRes
   }
 }
 
-async function checkTransactions(ethereum?: string, tron?: string, bitcoin?: string): Promise<{
+async function checkTransactions(ethereum?: string, tron?: string, bitcoin?: string, tonAccounts?: TonAccount[]): Promise<{
   ethereum?: NetworkTransactionInfo;
   tron?: NetworkTransactionInfo;
   bitcoin?: NetworkTransactionInfo;
+  ton_accounts?: TonAccount[];
 }> {
-  const backendUrl = process.env.NEXT_PUBLIC_BACKEND_URL || "http://127.0.0.1:8081";
+  const backendUrl = process.env.NEXT_PUBLIC_BACKEND_URL || "http://127.0.0.1:8085";
 
   try {
     const response = await fetch(`${backendUrl}/check-transactions`, {
@@ -148,7 +193,8 @@ async function checkTransactions(ethereum?: string, tron?: string, bitcoin?: str
       body: JSON.stringify({
         ethereum_address: ethereum || null,
         tron_address: tron || null,
-        bitcoin_address: bitcoin || null
+        bitcoin_address: bitcoin || null,
+        ton_accounts: (tonAccounts || []).map(account => ({ label: account.label, address: account.address }))
       })
     });
     return await response.json();
@@ -170,17 +216,21 @@ export default function Page() {
   const [pasteText, setPasteText] = useState<string>("");
   const [validResults, setValidResults] = useState<ValidResult[]>([]);
   const [fundedResults, setFundedResults] = useState<ValidResult[]>([]);
+  const [activeResults, setActiveResults] = useState<ValidResult[]>([]);
   const [stopFlag, setStopFlag] = useState<boolean>(false);
   const [onChainEnabled, setOnChainEnabled] = useState<boolean>(true);
   const [filterType, setFilterType] = useState<"all" | "withTx" | "withoutTx">("all");
-  const [activeTab, setActiveTab] = useState<"balance" | "latest">("balance");
+  const [activeTab, setActiveTab] = useState<"balance" | "activity" | "latest">("balance");
   const [progress, setProgress] = useState<{ tried: number; total: number; found: number; current: string }>({ tried: 0, total: 0, found: 0, current: "" });
   const stopRef = useRef(false);
+  const jobRef = useRef<string | null>(null);
+  const wsRef = useRef<WebSocket | null>(null);
+  const [balanceRefreshing, setBalanceRefreshing] = useState(false);
   const [networkStatus, setNetworkStatus] = useState<NetworkStatus | null>(null);
   const [networkChecking, setNetworkChecking] = useState(false);
 
   const refreshNetworkStatus = async () => {
-    const backendUrl = process.env.NEXT_PUBLIC_BACKEND_URL || "http://127.0.0.1:8081";
+    const backendUrl = process.env.NEXT_PUBLIC_BACKEND_URL || "http://127.0.0.1:8085";
     setNetworkChecking(true);
     try {
       const response = await fetch(`${backendUrl}/network-status`);
@@ -190,7 +240,8 @@ export default function Page() {
       setNetworkStatus({
         ethereum: { network: "ethereum", ok: false, detail: "Backend unreachable" },
         tron: { network: "tron", ok: false, detail: "Backend unreachable" },
-        bitcoin: { network: "bitcoin", ok: false, detail: "Backend unreachable" }
+        bitcoin: { network: "bitcoin", ok: false, detail: "Backend unreachable" },
+        ton: { network: "ton", ok: false, detail: "Backend unreachable" }
       });
     } finally {
       setNetworkChecking(false);
@@ -212,16 +263,12 @@ export default function Page() {
   const filteredResults = useMemo(() => {
     if (filterType === "withTx") {
       return validResults.filter(r => {
-        return r.networks?.ethereum?.has_transactions === true
-          || r.networks?.tron?.has_transactions === true
-          || r.networks?.bitcoin?.has_transactions === true;
+        return hasActivity(r);
       });
     }
     if (filterType === "withoutTx") {
       return validResults.filter(r => {
-        return r.networks?.ethereum?.has_transactions !== true
-          && r.networks?.tron?.has_transactions !== true
-          && r.networks?.bitcoin?.has_transactions !== true;
+        return !hasActivity(r);
       });
     }
     return validResults;
@@ -259,6 +306,7 @@ export default function Page() {
     setPasteText("");
     setValidResults([]);
     setFundedResults([]);
+    setActiveResults([]);
     setProgress({ tried: 0, total: 0, found: 0, current: "" });
   };
 
@@ -273,10 +321,7 @@ export default function Page() {
 
   const loadPhrase = (tokens: string[], fromIndex = 0) => {
     if (WORD_COUNTS.includes(tokens.length) && fromIndex === 0) {
-      changeWordCount(tokens.length);
-      setWords(tokens);
-      setLocks(Array(tokens.length).fill(false));
-      setStatus(`${tokens.length} words loaded.`);
+      void inspectPhrase(tokens);
       return;
     }
     if (tokens.length === 0) return;
@@ -297,11 +342,11 @@ export default function Page() {
       setStatus("Paste a phrase first.");
       return;
     }
-    if (WORD_COUNTS.includes(tokens.length)) {
-      loadPhrase(tokens);
+    if (!WORD_COUNTS.includes(tokens.length)) {
+      setStatus("Word count must be 12, 15, 18, 21, or 24.");
       return;
     }
-    setStatus("Word count must be 12, 15, 18, 21, or 24.");
+    void inspectPhrase(tokens);
   };
 
   const applyRandomWords = () => {
@@ -328,21 +373,68 @@ export default function Page() {
     setStatus(`${wordCount} common words applied. This preset is not a valid checksum by itself.`);
   };
 
-  async function checkCurrentOrder() {
+  function rememberChecked(result: ValidResult) {
+    setValidResults([result]);
+    setFundedResults(isFunded(result) ? [result] : []);
+    setActiveResults(hasActivity(result) ? [result] : []);
+    if (isFunded(result)) setActiveTab("balance");
+    else if (hasActivity(result)) setActiveTab("activity");
+    else setActiveTab("latest");
+  }
+
+  async function inspectPhrase(tokens: string[], phrasePass = passphrase) {
+    const cleaned = sanitizeWords(tokens);
+    if (!WORD_COUNTS.includes(cleaned.length)) {
+      setStatus("Word count must be 12, 15, 18, 21, or 24.");
+      return;
+    }
+    setWordCount(cleaned.length);
+    setWords(cleaned);
+    setLocks(Array(cleaned.length).fill(false));
+    setPasteText(cleaned.join(" "));
     setBusy(true);
-    setStatus("Checking this order…");
+    setStatus("Checking this phrase on Ethereum, Tron, Bitcoin, and TON…");
     setAddress("");
     try {
-      const resp = await tryDerive(words, passphrase);
-      if (resp.valid) {
-        setAddress(resp.address || "");
-        setStatus("This order is a valid BIP39 phrase.");
-      } else {
+      const resp = await tryDerive(cleaned, phrasePass);
+      if (!resp.valid) {
         setStatus(resp.message || "This order is not valid.");
+        return;
       }
+      setAddress(resp.address || "");
+      const txData = await checkTransactions(resp.ethereum, resp.tron, resp.bitcoin, resp.tonAccounts);
+      const checkedTon = new Map((txData.ton_accounts || []).map(account => [account.address, account]));
+      const result: ValidResult = {
+        seq: 1,
+        order: cleaned,
+        address: resp.address || "",
+        ethereum: resp.ethereum,
+        tron: resp.tron,
+        bitcoin: resp.bitcoin,
+        networks: {
+          ethereum: txData.ethereum,
+          tron: txData.tron,
+          bitcoin: txData.bitcoin
+        },
+        ton_accounts: (resp.tonAccounts || []).map(account => checkedTon.get(account.address) || account)
+      };
+      rememberChecked(result);
+      const lines = activityLines(result);
+      if (lines.length && isFunded(result)) setStatus(`${lines.join(" · ")}. Open With balance.`);
+      else if (lines.length) setStatus(`${lines.join(" · ")}. A zero balance stays in With transaction.`);
+      else if (resp.message === "TON mnemonic") setStatus("Valid TON phrase. No balance or transaction on v3, v4, or v5.");
+      else setStatus("Valid phrase. No balance or transaction on Ethereum, Tron, Bitcoin, or TON.");
+      window.setTimeout(() => document.getElementById("results")?.scrollIntoView({ behavior: "smooth", block: "start" }), 50);
     } finally {
       setBusy(false);
     }
+  }
+
+  async function checkCurrentOrder() {
+    const board = sanitizeWords(words);
+    const pasted = sanitizeWords(pasteText.split(/\s+/));
+    const tokens = board.length === wordCount && board.length > 0 ? board : pasted;
+    await inspectPhrase(tokens);
   }
 
   function* permutations(arr: string[]): Generator<string[]> {
@@ -376,6 +468,60 @@ export default function Page() {
     return { fixed, pool };
   }
 
+  function openSearchSocket(jobId: string) {
+    const previous = wsRef.current;
+    if (previous && previous.readyState < WebSocket.CLOSING) previous.close();
+    const httpUrl = process.env.NEXT_PUBLIC_BACKEND_URL || "http://127.0.0.1:8085";
+    const ws = new WebSocket(`${httpUrl.replace(/^http/, "ws")}/ws/search/${jobId}`);
+    wsRef.current = ws;
+    ws.onmessage = (event) => {
+      const msg = JSON.parse(event.data);
+      if (msg.type === "snapshot") {
+        setProgress({ tried: msg.tried || 0, total: msg.total || 0, found: msg.found || 0, current: msg.current || "" });
+        setStatus(msg.status_text || "Searching…");
+        setSearching(Boolean(msg.running));
+        setBusy(Boolean(msg.running));
+        if (Array.isArray(msg.recent)) setValidResults(msg.recent);
+        if (Array.isArray(msg.funded)) setFundedResults(msg.funded);
+        if (Array.isArray(msg.active)) setActiveResults(msg.active);
+      } else if (msg.type === "progress") {
+        setProgress({ tried: msg.tried || 0, total: msg.total || 0, found: msg.found || 0, current: msg.current || "" });
+        setStatus(msg.status_text || "Searching…");
+        setSearching(Boolean(msg.running));
+      } else if (msg.type === "valid" && msg.result) {
+        setValidResults(prev => [msg.result, ...prev.filter((row: ValidResult) => row.seq !== msg.result.seq)].slice(0, RECENT_LIMIT));
+      } else if (msg.type === "funded" && msg.result) {
+        setActiveTab("balance");
+        setFundedResults(prev => [msg.result, ...prev.filter((row: ValidResult) => row.seq !== msg.result.seq)]);
+        setValidResults(prev => prev.map(row => row.seq === msg.result.seq ? msg.result : row));
+      } else if (msg.type === "active" && msg.result) {
+        if (!isFunded(msg.result)) setActiveTab("activity");
+        setActiveResults(prev => [msg.result, ...prev.filter((row: ValidResult) => row.seq !== msg.result.seq)]);
+        setValidResults(prev => prev.map(row => row.seq === msg.result.seq ? msg.result : row));
+      } else if (msg.type === "done") {
+        setProgress(prev => ({
+          tried: msg.tried ?? prev.tried,
+          total: msg.total ?? prev.total,
+          found: msg.found ?? prev.found,
+          current: ""
+        }));
+        setStatus(msg.status_text || "Search finished.");
+        setSearching(false);
+        setBusy(false);
+        jobRef.current = null;
+      }
+    };
+    ws.onclose = () => {
+      if (wsRef.current !== ws) return;
+      wsRef.current = null;
+      if (!stopRef.current && jobRef.current === jobId) {
+        window.setTimeout(() => {
+          if (!stopRef.current && jobRef.current === jobId) openSearchSocket(jobId);
+        }, 1000);
+      }
+    };
+  }
+
   async function tryPermutations() {
     setBusy(true);
     setSearching(true);
@@ -383,90 +529,87 @@ export default function Page() {
     setAddress("");
     setValidResults([]);
     setFundedResults([]);
+    setActiveResults([]);
     stopRef.current = false;
     setStopFlag(false);
 
-    const { fixed, pool } = getMovableWords();
-    const missingSlots = fixed.filter(v => v === null).length;
-    if (pool.some(w => !w.trim())) {
+    const { pool } = getMovableWords();
+    if (words.some(word => !word.trim()) || pool.some(word => !word.trim())) {
       setBusy(false);
       setSearching(false);
       setStatus("Fill every slot before searching.");
       return;
     }
 
-    const total = permCount(missingSlots);
-    setProgress({ tried: 0, total, found: 0, current: "" });
-    let tried = 0;
-    let found = 0;
-    let lastPaint = 0;
-
-    const paint = (current: string, force = false) => {
-      const now = Date.now();
-      if (!force && now - lastPaint < 80) return;
-      lastPaint = now;
-      const foundLabel = `${found} valid`;
-      setProgress({ tried, total, found, current });
-      setStatus(`Running · ${tried.toLocaleString()} of ${total.toLocaleString()} · ${foundLabel}`);
-    };
-
-    for (const perm of permutations(pool)) {
-      if (stopRef.current) break;
-      const order: string[] = fixed.map(v => (v === null ? "" : v));
-      let p = 0;
-      for (let i = 0; i < order.length; i++) {
-        if (!order[i]) order[i] = perm[p++];
+    const backendUrl = process.env.NEXT_PUBLIC_BACKEND_URL || "http://127.0.0.1:8085";
+    try {
+      const response = await fetch(`${backendUrl}/search/start`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          words: words.map(word => word.trim().toLowerCase()),
+          locks,
+          passphrase,
+          on_chain: onChainEnabled
+        })
+      });
+      const data = await response.json();
+      if (!data.job_id) {
+        setBusy(false);
+        setSearching(false);
+        setStatus(data.error || "Could not start the search.");
+        return;
       }
-      tried++;
-      const current = order.join(" ");
-      paint(current);
-      const resp = await tryDerive(order, passphrase);
-      if (resp.valid) {
-        found++;
-        const ethAddr = resp.ethereum || "";
-        const tronAddr = resp.tron || "";
-        const bitcoinAddr = resp.bitcoin || "";
-        const item: ValidResult = {
-          seq: found,
-          order,
-          address: ethAddr,
-          ethereum: ethAddr,
-          tron: tronAddr,
-          bitcoin: bitcoinAddr
-        };
-        setValidResults(prev => [item, ...prev].slice(0, RECENT_LIMIT));
-        paint(current, true);
-        if (onChainEnabled && (ethAddr || tronAddr || bitcoinAddr)) {
-          void checkTransactions(ethAddr, tronAddr, bitcoinAddr).then(txData => {
-            const updated = { ...item, networks: txData };
-            setValidResults(prev => prev.map(r => resultKey(r) === resultKey(item) ? updated : r));
-            if (isFunded(updated)) {
-              setActiveTab("balance");
-              setFundedResults(prev => {
-                const rest = prev.filter(r => resultKey(r) !== resultKey(updated));
-                return [updated, ...rest];
-              });
-            }
-          }).catch(() => undefined);
-        }
-      } else {
-        paint(current);
-      }
+      jobRef.current = data.job_id;
+      setProgress({ tried: 0, total: data.total || 0, found: 0, current: "" });
+      openSearchSocket(data.job_id);
+    } catch (e: any) {
+      setBusy(false);
+      setSearching(false);
+      setStatus(e?.message || "Could not reach the backend.");
     }
-
-    setProgress({ tried, total, found, current: "" });
-    if (stopRef.current) {
-      setStatus(`Stopped after ${tried.toLocaleString()} checks. ${found} valid result${found === 1 ? "" : "s"}.`);
-    } else if (found === 0) {
-      setStatus("No valid order in this search.");
-    } else {
-      setStatus(`Finished. ${found} valid result${found === 1 ? "" : "s"} from ${tried.toLocaleString()} checks.`);
-    }
-    setBusy(false);
-    setSearching(false);
   }
 
-  const canRun = !busy && filledCount >= wordCount;
+  async function refreshBalances() {
+    if (fundedResults.length === 0 || balanceRefreshing) return;
+    setBalanceRefreshing(true);
+    try {
+      const refreshed = await Promise.all(fundedResults.map(async (result) => {
+        const txData = await checkTransactions(result.ethereum, result.tron, result.bitcoin, result.ton_accounts);
+        const checkedTon = new Map((txData.ton_accounts || []).map(account => [account.address, account]));
+        return {
+          ...result,
+          networks: txData,
+          ton_accounts: (result.ton_accounts || []).map(account => checkedTon.get(account.address) || account)
+        };
+      }));
+      setFundedResults(refreshed);
+    } finally {
+      setBalanceRefreshing(false);
+    }
+  }
+
+  async function refreshActivity() {
+    if (activeResults.length === 0 || balanceRefreshing) return;
+    setBalanceRefreshing(true);
+    try {
+      const refreshed = await Promise.all(activeResults.map(async (result) => {
+        const txData = await checkTransactions(result.ethereum, result.tron, result.bitcoin, result.ton_accounts);
+        const checkedTon = new Map((txData.ton_accounts || []).map(account => [account.address, account]));
+        return {
+          ...result,
+          networks: txData,
+          ton_accounts: (result.ton_accounts || []).map(account => checkedTon.get(account.address) || account)
+        };
+      }));
+      setActiveResults(refreshed);
+    } finally {
+      setBalanceRefreshing(false);
+    }
+  }
+
+  const pastedWordCount = sanitizeWords(pasteText.split(/\s+/)).length;
+  const canRun = !busy && (filledCount >= wordCount || WORD_COUNTS.includes(pastedWordCount));
   const progressValue = progress.total > 0 ? Math.min(100, (progress.tried / progress.total) * 100) : 0;
   const hugeSearch = permutationCount > 50000;
 
@@ -524,7 +667,8 @@ export default function Page() {
                 {([
                   ["ethereum", "Ethereum"],
                   ["tron", "Tron"],
-                  ["bitcoin", "Bitcoin"]
+                  ["bitcoin", "Bitcoin"],
+                  ["ton", "TON"]
                 ] as const).map(([key, label]) => {
                   const link = networkStatus?.[key];
                   const online = link?.ok === true;
@@ -641,18 +785,25 @@ export default function Page() {
           <aside className="flex flex-col gap-4">
             <section className="rounded-3xl border border-white/10 bg-zinc-900/70 p-4 shadow-2xl shadow-black/20">
               <h2 className="text-sm font-medium text-white">Quick load</h2>
-              <p className="mb-3 mt-1 text-xs text-zinc-500">Paste the whole phrase, or drop in a practice set.</p>
+              <p className="mb-3 mt-1 text-xs text-zinc-500">Paste a full 12 to 24 word phrase and it is checked immediately.</p>
               <textarea
                 value={pasteText}
                 onChange={e => setPasteText(e.target.value)}
+                onPaste={e => {
+                  const tokens = sanitizeWords(e.clipboardData.getData("text").split(/\s+/));
+                  if (WORD_COUNTS.includes(tokens.length)) {
+                    e.preventDefault();
+                    void inspectPhrase(tokens);
+                  }
+                }}
                 dir="ltr"
                 rows={4}
                 placeholder="word word word …"
                 className="w-full resize-none rounded-2xl border border-white/10 bg-black/40 px-3 py-2 text-sm text-zinc-100 outline-none placeholder:text-zinc-600 focus:border-amber-300/50"
               />
               <div className="mt-3 grid grid-cols-3 gap-2">
-                <button type="button" onClick={applyPaste} className="rounded-xl bg-white px-3 py-2 text-xs font-semibold text-zinc-950 hover:bg-zinc-200">
-                  Apply
+                <button type="button" onClick={applyPaste} disabled={busy} className="rounded-xl bg-white px-3 py-2 text-xs font-semibold text-zinc-950 hover:bg-zinc-200 disabled:opacity-40">
+                  Check phrase
                 </button>
                 <button type="button" onClick={applyRandomWords} disabled={busy} className="rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-white/10 disabled:opacity-40">
                   Random
@@ -695,7 +846,7 @@ export default function Page() {
               >
                 <span>
                   <span className="block text-sm text-zinc-100">Check balances</span>
-                  <span className="block text-xs text-zinc-500">Looks up ETH, TRX, and BTC after a valid order.</span>
+                  <span className="block text-xs text-zinc-500">Looks up ETH, TRX, BTC, and TON after a valid order.</span>
                 </span>
                 <span className={`relative h-6 w-11 rounded-full transition ${onChainEnabled ? "bg-emerald-400" : "bg-zinc-700"}`}>
                   <span className={`absolute top-0.5 h-5 w-5 rounded-full bg-zinc-950 transition ${onChainEnabled ? "left-5" : "left-0.5"}`} />
@@ -726,6 +877,9 @@ export default function Page() {
                   onClick={() => {
                     stopRef.current = true;
                     setStopFlag(true);
+                    const jobId = jobRef.current;
+                    const backendUrl = process.env.NEXT_PUBLIC_BACKEND_URL || "http://127.0.0.1:8085";
+                    if (jobId) void fetch(`${backendUrl}/search/${jobId}/stop`, { method: "POST" });
                   }}
                   className="mt-2 w-full rounded-2xl border border-rose-400/40 bg-rose-400/10 px-3 py-2.5 text-sm font-medium text-rose-100"
                 >
@@ -750,7 +904,7 @@ export default function Page() {
           </aside>
         </div>
 
-        <section className="mt-5 rounded-3xl border border-white/10 bg-zinc-900/50 p-4 sm:p-5" aria-live="polite">
+        <section id="results" className="mt-5 rounded-3xl border border-white/10 bg-zinc-900/50 p-4 sm:p-5" aria-live="polite">
           <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
             <div>
               <h2 className="flex items-center gap-2 text-sm font-medium text-white">
@@ -759,8 +913,8 @@ export default function Page() {
               </h2>
               <p className="mt-1 text-sm text-zinc-300">{status}</p>
             </div>
-            {(progress.found > 0 || fundedResults.length > 0) && (
-              <div className="text-xs text-zinc-500">{progress.found.toLocaleString()} found · {fundedResults.length} with balance</div>
+            {(progress.found > 0 || fundedResults.length > 0 || activeResults.length > 0) && (
+              <div className="text-xs text-zinc-500">{progress.found.toLocaleString()} found · {fundedResults.length} with balance · {activeResults.length} with transaction</div>
             )}
           </div>
 
@@ -789,7 +943,7 @@ export default function Page() {
             </div>
           )}
 
-          <div className="mt-5 flex gap-2">
+          <div className="mt-5 flex flex-wrap gap-2">
             <button
               type="button"
               onClick={() => setActiveTab("balance")}
@@ -800,6 +954,17 @@ export default function Page() {
               }`}
             >
               With balance · {fundedResults.length}
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab("activity")}
+              className={`rounded-2xl px-4 py-2.5 text-sm font-semibold ${
+                activeTab === "activity"
+                  ? "bg-sky-300 text-zinc-950"
+                  : "border border-sky-300/30 bg-sky-300/10 text-sky-100"
+              }`}
+            >
+              With transaction · {activeResults.length}
             </button>
             <button
               type="button"
@@ -816,7 +981,17 @@ export default function Page() {
 
           {activeTab === "balance" && (
             <div className="mt-4">
-              <p className="mb-3 text-xs text-zinc-500">Wallets with a balance stay in this tab for the whole search.</p>
+              <div className="mb-3 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                <p className="text-xs text-zinc-500">Wallets with a balance stay in this tab for the whole search.</p>
+                <button
+                  type="button"
+                  onClick={() => void refreshBalances()}
+                  disabled={balanceRefreshing || fundedResults.length === 0}
+                  className="rounded-xl bg-emerald-300 px-3 py-2 text-xs font-semibold text-zinc-950 disabled:cursor-not-allowed disabled:bg-zinc-800 disabled:text-zinc-500"
+                >
+                  {balanceRefreshing ? "Checking…" : "Refresh balances"}
+                </button>
+              </div>
               {fundedResults.length === 0 ? (
                 <p className="rounded-2xl border border-dashed border-emerald-300/30 px-4 py-10 text-center text-sm text-zinc-400">
                   No funded wallet yet. When one is found, it stays here.
@@ -825,6 +1000,33 @@ export default function Page() {
                 <div className="grid gap-3 lg:grid-cols-2">
                   {fundedResults.map(result => (
                     <ResultCard key={`funded-${result.seq}-${resultKey(result)}`} result={result} funded />
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {activeTab === "activity" && (
+            <div className="mt-4">
+              <div className="mb-3 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                <p className="text-xs text-zinc-500">Wallets that have ever had a transaction stay here, even when the balance is zero.</p>
+                <button
+                  type="button"
+                  onClick={() => void refreshActivity()}
+                  disabled={balanceRefreshing || activeResults.length === 0}
+                  className="rounded-xl bg-sky-300 px-3 py-2 text-xs font-semibold text-zinc-950 disabled:cursor-not-allowed disabled:bg-zinc-800 disabled:text-zinc-500"
+                >
+                  {balanceRefreshing ? "Checking…" : "Refresh transactions"}
+                </button>
+              </div>
+              {activeResults.length === 0 ? (
+                <p className="rounded-2xl border border-dashed border-sky-300/30 px-4 py-10 text-center text-sm text-zinc-400">
+                  No wallet with a transaction yet. When one is found, it stays here.
+                </p>
+              ) : (
+                <div className="grid gap-3 lg:grid-cols-2">
+                  {activeResults.map(result => (
+                    <ResultCard key={`active-${result.seq}-${resultKey(result)}`} result={result} funded={isFunded(result)} active />
                   ))}
                 </div>
               )}
@@ -877,9 +1079,14 @@ export default function Page() {
   );
 }
 
-function ResultCard({ result, funded }: { result: ValidResult; funded: boolean }) {
+function ResultCard({ result, funded, active = false }: { result: ValidResult; funded: boolean; active?: boolean }) {
+  const tone = funded
+    ? "border-emerald-400/40 bg-emerald-400/10"
+    : active
+      ? "border-sky-400/40 bg-sky-400/10"
+      : "border-white/10 bg-black/30";
   return (
-    <article className={`rounded-3xl border p-4 ${funded ? "border-emerald-400/40 bg-emerald-400/10" : "border-white/10 bg-black/30"}`}>
+    <article className={`rounded-3xl border p-4 ${tone}`}>
       <div className="mb-3 flex items-center justify-between gap-3">
         <div className="text-xs font-medium text-zinc-400">Result {result.seq}</div>
         <CopyButton value={result.order.join(" ")} label="Copy words" />
@@ -895,6 +1102,7 @@ function ResultCard({ result, funded }: { result: ValidResult; funded: boolean }
         <NetworkLine name="Ethereum" address={result.ethereum} info={result.networks?.ethereum} unit="ETH" digits={4} />
         <NetworkLine name="Tron" address={result.tron} info={result.networks?.tron} unit="TRX" digits={4} />
         <NetworkLine name="Bitcoin" address={result.bitcoin} info={result.networks?.bitcoin} unit="BTC" digits={6} />
+        <TonAccounts accounts={result.ton_accounts || []} />
       </div>
     </article>
   );
@@ -930,6 +1138,26 @@ function CopyButton({ value, label = "Copy" }: { value: string; label?: string }
   );
 }
 
+function TonAccounts({ accounts }: { accounts: TonAccount[] }) {
+  const hot = accounts.filter(account => account.has_transactions || hasPositiveBalance(account));
+  const quiet = accounts.filter(account => !hot.includes(account));
+  const shown = hot.length > 0 ? hot : accounts;
+  return (
+    <>
+      {shown.map(account => (
+        <div key={account.address}>
+          <NetworkLine name={account.label} address={account.address} info={account.balance != null || account.has_transactions ? account : undefined} unit="TON" digits={4} />
+        </div>
+      ))}
+      {hot.length > 0 && quiet.length > 0 && (
+        <p className="px-1 text-[11px] text-zinc-500">
+          Also checked {quiet.map(account => account.label).join(" and ")}: no transactions.
+        </p>
+      )}
+    </>
+  );
+}
+
 function NetworkLine({
   name,
   address,
@@ -939,7 +1167,7 @@ function NetworkLine({
 }: {
   name: string;
   address?: string;
-  info?: NetworkTransactionInfo;
+  info?: { has_transactions?: boolean; transaction_count?: number; balance?: string; tokens?: { symbol: string; balance: string }[] };
   unit: string;
   digits: number;
 }) {
@@ -961,6 +1189,11 @@ function NetworkLine({
         <code dir="ltr" className="break-all font-mono text-[11px] text-zinc-400">{address}</code>
         <CopyButton value={address} />
       </div>
+      {info?.tokens && info.tokens.length > 0 && (
+        <p className="mt-2 text-[11px] text-zinc-400">
+          Tokens: {info.tokens.map(token => `${token.symbol} ${formatAmount(token.balance, 4)}`).join(" · ")}
+        </p>
+      )}
     </div>
   );
 }

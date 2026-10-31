@@ -1,4 +1,4 @@
-from fastapi import FastAPI
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from typing import List, Optional, Dict, Any
@@ -6,9 +6,14 @@ import logging
 import asyncio
 import httpx
 import hashlib
+import json
+import time
+import uuid
+from urllib.parse import quote
 
 from mnemonic import Mnemonic
 from eth_account import Account
+from app.ton_wallet import derive_ton_accounts
 
 # Setup logging
 logging.basicConfig(
@@ -42,29 +47,47 @@ class DeriveResponse(BaseModel):
 	address: Optional[str]
 	message: Optional[str]
 
+class TonToken(BaseModel):
+	symbol: str
+	balance: str
+
+
+class TonAccount(BaseModel):
+	label: str
+	address: str
+	has_transactions: bool = False
+	transaction_count: Optional[int] = None
+	balance: Optional[str] = None
+	tokens: List[TonToken] = Field(default_factory=list)
+
+
 class DeriveAllResponse(BaseModel):
 	valid_mnemonic: bool
 	ethereum: Optional[str]
 	tron: Optional[str]
 	bitcoin: Optional[str]
+	ton_accounts: List[TonAccount] = Field(default_factory=list)
 	message: Optional[str]
 
 class CheckTransactionsRequest(BaseModel):
 	ethereum_address: Optional[str] = None
 	tron_address: Optional[str] = None
 	bitcoin_address: Optional[str] = None
+	ton_accounts: List[TonAccount] = Field(default_factory=list)
 
 class TransactionInfo(BaseModel):
 	network: str
 	has_transactions: bool
 	transaction_count: Optional[int] = None
 	balance: Optional[str] = None
+	tokens: List[TonToken] = Field(default_factory=list)
 	recent_transactions: Optional[List[Dict[str, Any]]] = None
 
 class CheckTransactionsResponse(BaseModel):
 	ethereum: Optional[TransactionInfo] = None
 	tron: Optional[TransactionInfo] = None
 	bitcoin: Optional[TransactionInfo] = None
+	ton_accounts: List[TonAccount] = Field(default_factory=list)
 
 
 @app.get("/health")
@@ -82,6 +105,7 @@ class NetworkStatusResponse(BaseModel):
 	ethereum: NetworkLink
 	tron: NetworkLink
 	bitcoin: NetworkLink
+	ton: NetworkLink
 
 
 async def probe_network(client: httpx.AsyncClient, network: str, url: str, accept) -> NetworkLink:
@@ -98,24 +122,40 @@ async def probe_network(client: httpx.AsyncClient, network: str, url: str, accep
 
 @app.get("/network-status", response_model=NetworkStatusResponse)
 async def network_status():
-	etherscan_key = "YourApiKeyToken"
+	async def probe_bitcoin(client: httpx.AsyncClient) -> NetworkLink:
+		primary = await probe_network(
+			client,
+			"bitcoin",
+			"https://blockstream.info/api/blocks/tip/height",
+			lambda response: response.text.strip().isdigit(),
+		)
+		if primary.ok:
+			return primary
+		return await probe_network(
+			client,
+			"bitcoin",
+			"https://mempool.space/api/blocks/tip/height",
+			lambda response: response.text.strip().isdigit(),
+		)
 
 	async def probe_ethereum(client: httpx.AsyncClient) -> NetworkLink:
-		url = f"https://api.etherscan.io/v2/api?chainid=1&module=proxy&action=eth_blockNumber&apikey={etherscan_key}"
-		try:
-			response = await client.get(url)
-			response.raise_for_status()
-			data = response.json()
-			if str(data.get("result", "")).startswith("0x"):
-				return NetworkLink(network="ethereum", ok=True, detail="Connected")
-			message = str(data.get("result") or data.get("message") or "Unexpected response")
-			return NetworkLink(network="ethereum", ok=True, detail=f"Reached Etherscan. {message}")
-		except Exception as e:
-			logger.warning(f"❌ ethereum link: {e}")
-			return NetworkLink(network="ethereum", ok=False, detail="Not reachable")
+		blockscout = await probe_network(
+			client,
+			"ethereum",
+			"https://eth.blockscout.com/api/v2/addresses/0x0000000000000000000000000000000000000000",
+			lambda response: isinstance(response.json(), dict),
+		)
+		if blockscout.ok:
+			return blockscout
+		return await probe_network(
+			client,
+			"ethereum",
+			"https://api.blockcypher.com/v1/eth/main",
+			lambda response: isinstance(response.json().get("height"), int),
+		)
 
 	async with httpx.AsyncClient(timeout=6.0, follow_redirects=True) as client:
-		ethereum, tron, bitcoin = await asyncio.gather(
+		ethereum, tron, bitcoin, ton = await asyncio.gather(
 			probe_ethereum(client),
 			probe_network(
 				client,
@@ -123,20 +163,22 @@ async def network_status():
 				"https://apilist.tronscanapi.com/api/block?start=0&limit=1",
 				lambda response: response.status_code == 200 and bool(response.content),
 			),
+			probe_bitcoin(client),
 			probe_network(
 				client,
-				"bitcoin",
-				"https://blockstream.info/api/blocks/tip/height",
-				lambda response: response.text.strip().isdigit(),
+				"ton",
+				"https://tonapi.io/v2/blockchain/masterchain-head",
+				lambda response: isinstance(response.json(), dict),
 			),
 		)
 	logger.info(
-		"🌐 network status | ethereum=%s tron=%s bitcoin=%s",
+		"🌐 network status | ethereum=%s tron=%s bitcoin=%s ton=%s",
 		"up" if ethereum.ok else "down",
 		"up" if tron.ok else "down",
 		"up" if bitcoin.ok else "down",
+		"up" if ton.ok else "down",
 	)
-	return NetworkStatusResponse(ethereum=ethereum, tron=tron, bitcoin=bitcoin)
+	return NetworkStatusResponse(ethereum=ethereum, tron=tron, bitcoin=bitcoin, ton=ton)
 
 
 def base58_encode(data: bytes) -> str:
@@ -257,9 +299,14 @@ async def derive_all(req: DeriveRequest):
 	preview = f"{words[0]} {words[1]} ... {words[-1]}" if len(words) >= 2 else words[0] if words else "empty"
 	logger.info(f"🔍 بررسی عبارت: {preview} ({len(words)} کلمه)")
 
-	if not Mnemonic("english").check(mnemonic_str):
-		logger.warning(f"❌ BIP39 نامعتبر")
-		return DeriveAllResponse(valid_mnemonic=False, ethereum=None, tron=None, bitcoin=None, message="Invalid BIP39 checksum/words")
+	bip39_ok = Mnemonic("english").check(mnemonic_str)
+	ton_accounts = [TonAccount(**row) for row in derive_ton_accounts(words, req.passphrase or "", include_native=True, include_bip39=bip39_ok)]
+	if not bip39_ok and not ton_accounts:
+		logger.warning("❌ عبارت با BIP39 و TON جور نیست")
+		return DeriveAllResponse(valid_mnemonic=False, ethereum=None, tron=None, bitcoin=None, message="Not a valid BIP39 or TON phrase")
+	if not bip39_ok:
+		logger.info(f"✅ عبارت TON معتبر است · {len(ton_accounts)} آدرس")
+		return DeriveAllResponse(valid_mnemonic=True, ethereum=None, tron=None, bitcoin=None, ton_accounts=ton_accounts, message="TON mnemonic")
 
 	Account.enable_unaudited_hdwallet_features()
 	derivation_path = f"m/44'/60'/{req.account_index}'/{req.change}/{req.address_index}"
@@ -281,13 +328,10 @@ async def derive_all(req: DeriveRequest):
 			private_key_obj = keys.PrivateKey(private_key_bytes)
 			
 			# Get uncompressed public key for Tron (same as Ethereum)
-			public_key_uncompressed = private_key_obj.public_key.to_bytes(compressed=False)
-			# Remove 0x04 prefix if present
-			if public_key_uncompressed[0] == 0x04:
+			public_key_uncompressed = private_key_obj.public_key.to_bytes()
+			if public_key_uncompressed and public_key_uncompressed[0] == 0x04:
 				public_key_uncompressed = public_key_uncompressed[1:]
-			
-			# Get compressed public key for Bitcoin
-			public_key_compressed = private_key_obj.public_key.to_bytes(compressed=True)
+			public_key_compressed = private_key_obj.public_key.to_compressed_bytes()
 			
 			# Derive Tron (uses uncompressed public key like Ethereum)
 			tron_addr = derive_tron_address(public_key_uncompressed)
@@ -303,98 +347,626 @@ async def derive_all(req: DeriveRequest):
 			tron_addr = ""
 			bitcoin_addr = ""
 		
-		return DeriveAllResponse(valid_mnemonic=True, ethereum=eth_addr, tron=tron_addr if tron_addr else None, bitcoin=bitcoin_addr if bitcoin_addr else None, message=None)
+		return DeriveAllResponse(valid_mnemonic=True, ethereum=eth_addr, tron=tron_addr if tron_addr else None, bitcoin=bitcoin_addr if bitcoin_addr else None, ton_accounts=ton_accounts, message=None)
 	except Exception as e:
 		logger.error(f"❌ خطا در مشتق‌سازی: {str(e)}")
+		if ton_accounts:
+			return DeriveAllResponse(valid_mnemonic=True, ethereum=None, tron=None, bitcoin=None, ton_accounts=ton_accounts, message="TON mnemonic")
 		return DeriveAllResponse(valid_mnemonic=False, ethereum=None, tron=None, bitcoin=None, message=f"Derivation error: {str(e)}")
+
+def ton_tokens(payload: Any) -> List[TonToken]:
+	rows = payload.get("balances") if isinstance(payload, dict) else None
+	if not isinstance(rows, list):
+		return []
+	tokens: List[TonToken] = []
+	for row in rows:
+		if not isinstance(row, dict):
+			continue
+		jetton = row.get("jetton") if isinstance(row.get("jetton"), dict) else {}
+		symbol = str(jetton.get("symbol") or "").strip()
+		if not symbol:
+			continue
+		decimals = int(jetton.get("decimals") or 9)
+		try:
+			raw = int(row.get("balance") or 0)
+		except (TypeError, ValueError):
+			raw = 0
+		tokens.append(TonToken(symbol=symbol, balance=str(raw / (10 ** decimals))))
+		if len(tokens) == 6:
+			break
+	return tokens
+
+
+async def lookup_ton_account(client: httpx.AsyncClient, account: TonAccount) -> TonAccount:
+	quoted = quote(account.address, safe="")
+	try:
+		info_response, tx_response, jetton_response = await asyncio.gather(
+			client.get(f"https://tonapi.io/v2/accounts/{quoted}"),
+			client.get(f"https://tonapi.io/v2/blockchain/accounts/{quoted}/transactions?limit=100"),
+			client.get(f"https://tonapi.io/v2/accounts/{quoted}/jettons"),
+		)
+		info_response.raise_for_status()
+		info = info_response.json()
+		transactions = []
+		if tx_response.status_code == 200:
+			body = tx_response.json()
+			if isinstance(body, dict):
+				transactions = body.get("transactions") or []
+			elif isinstance(body, list):
+				transactions = body
+		tokens = ton_tokens(jetton_response.json()) if jetton_response.status_code == 200 else []
+		balance_nano = int(info.get("balance") or 0)
+		status = str(info.get("status") or "")
+		last_activity = int(info.get("last_activity") or 0)
+		count = len(transactions) if isinstance(transactions, list) else 0
+		has_transactions = count > 0 or status in {"active", "uninit", "frozen"} or last_activity > 0
+		logger.info(f"✅ TON check: {account.label} {account.address} - {count} txns")
+		return account.model_copy(update={
+			"has_transactions": has_transactions,
+			"transaction_count": count if count else (1 if has_transactions else 0),
+			"balance": str(balance_nano / 1_000_000_000),
+			"tokens": tokens,
+		})
+	except Exception as e:
+		logger.error(f"❌ Error checking TON {account.label}: {e}")
+		return account
+
+
+def positive_tokens(rows: List[TonToken]) -> List[TonToken]:
+	kept: List[TonToken] = []
+	for token in rows:
+		try:
+			amount = float(token.balance)
+		except ValueError:
+			continue
+		if amount <= 0:
+			continue
+		kept.append(token)
+		if len(kept) == 6:
+			break
+	return kept
+
+
+def eth_tokens(payload: Any) -> List[TonToken]:
+	if not isinstance(payload, list):
+		return []
+	tokens: List[TonToken] = []
+	for row in payload:
+		if not isinstance(row, dict):
+			continue
+		token = row.get("token") if isinstance(row.get("token"), dict) else {}
+		if token.get("type") not in (None, "ERC-20"):
+			continue
+		symbol = str(token.get("symbol") or "").strip()
+		if not symbol:
+			continue
+		decimals = int(token.get("decimals") or 18)
+		try:
+			raw = int(row.get("value") or 0)
+		except (TypeError, ValueError):
+			raw = 0
+		tokens.append(TonToken(symbol=symbol, balance=str(raw / (10 ** decimals))))
+	return positive_tokens(tokens)
+
+
+def tron_tokens(payload: Any) -> List[TonToken]:
+	if not isinstance(payload, list):
+		return []
+	tokens: List[TonToken] = []
+	for row in payload:
+		if not isinstance(row, dict):
+			continue
+		symbol = str(row.get("tokenAbbr") or row.get("tokenName") or row.get("symbol") or "").strip()
+		if not symbol:
+			continue
+		decimals = int(row.get("tokenDecimal") or row.get("decimals") or 0)
+		raw = row.get("balance", row.get("amount", 0))
+		try:
+			if isinstance(raw, str) and "." in raw:
+				amount = raw
+			else:
+				amount = str(int(raw or 0) / (10 ** decimals)) if decimals else str(int(raw or 0))
+		except (TypeError, ValueError):
+			continue
+		tokens.append(TonToken(symbol=symbol, balance=amount))
+	return positive_tokens(tokens)
+
+
+async def read_json(client: httpx.AsyncClient, url: str) -> Any:
+	response = await client.get(url)
+	response.raise_for_status()
+	return response.json()
+
+
+def ethplorer_tokens(payload: Any) -> List[TonToken]:
+	if not isinstance(payload, dict):
+		return []
+	tokens: List[TonToken] = []
+	for row in payload.get("tokens") or []:
+		if not isinstance(row, dict):
+			continue
+		info = row.get("tokenInfo") if isinstance(row.get("tokenInfo"), dict) else {}
+		symbol = str(info.get("symbol") or "").strip()
+		if not symbol:
+			continue
+		decimals = int(info.get("decimals") or 18)
+		try:
+			raw = int(row.get("rawBalance") or 0)
+		except (TypeError, ValueError):
+			raw = 0
+		tokens.append(TonToken(symbol=symbol, balance=str(raw / (10 ** decimals))))
+	return positive_tokens(tokens)
+
+
+async def lookup_ethereum(client: httpx.AsyncClient, address: str) -> Optional[TransactionInfo]:
+	base = f"https://eth.blockscout.com/api/v2/addresses/{address}"
+	info, counters, token_payload = await asyncio.gather(
+		read_json(client, base),
+		read_json(client, f"{base}/counters"),
+		read_json(client, f"{base}/token-balances"),
+		return_exceptions=True,
+	)
+	info = info if isinstance(info, dict) else None
+	counters = counters if isinstance(counters, dict) else None
+	tokens = eth_tokens(token_payload) if isinstance(token_payload, list) else None
+	tx_count: Optional[int] = None
+	token_transfers = 0
+	balance: Optional[str] = None
+	if counters:
+		tx_count = int(counters.get("transactions_count") or 0)
+		token_transfers = int(counters.get("token_transfers_count") or 0)
+	if info is not None and info.get("coin_balance") is not None:
+		balance = str(int(info.get("coin_balance") or 0) / 1e18)
+	if tx_count is None or balance is None:
+		try:
+			fallback = await read_json(client, f"https://api.blockcypher.com/v1/eth/main/addrs/{address}/balance")
+			if balance is None:
+				balance = str(int(fallback.get("balance") or 0) / 1e18)
+			if tx_count is None:
+				tx_count = int(fallback.get("n_tx") or 0) + int(fallback.get("unconfirmed_n_tx") or 0)
+		except Exception as e:
+			logger.warning(f"Ethereum balance fallback failed: {e}")
+	if tokens is None:
+		try:
+			tokens = ethplorer_tokens(await read_json(
+				client,
+				f"https://api.ethplorer.io/getAddressInfo/{address}?apiKey=freekey",
+			))
+		except Exception as e:
+			logger.warning(f"Ethereum token fallback failed: {e}")
+			tokens = []
+	if tx_count is None and balance is None:
+		logger.error(f"❌ Error checking Ethereum: no usable response for {address}")
+		return None
+	count = tx_count or token_transfers
+	logger.info(f"✅ Ethereum check: {address} - {count} txns")
+	return TransactionInfo(
+		network="ethereum",
+		has_transactions=count > 0,
+		transaction_count=count,
+		balance=balance or "0",
+		tokens=tokens,
+	)
+
+
+async def lookup_tron(client: httpx.AsyncClient, address: str) -> Optional[TransactionInfo]:
+	try:
+		response = await client.get(f"https://apilist.tronscanapi.com/api/account?address={address}")
+		response.raise_for_status()
+		data = response.json()
+		count = int(data.get("totalTransactionCount") or 0)
+		if count == 0:
+			count = int(data.get("transactions_in") or 0) + int(data.get("transactions_out") or 0)
+		balance = str(int(data.get("balance") or 0) / 1e6)
+		tokens = tron_tokens(data.get("trc20token_balances"))
+		logger.info(f"✅ Tron check: {address} - {count} txns")
+		return TransactionInfo(
+			network="tron",
+			has_transactions=count > 0 or bool(tokens),
+			transaction_count=count,
+			balance=balance,
+			tokens=tokens,
+		)
+	except Exception as e:
+		logger.error(f"❌ Error checking Tron: {e}")
+		return None
+
+
+async def lookup_bitcoin(client: httpx.AsyncClient, address: str) -> Optional[TransactionInfo]:
+	urls = [
+		f"https://blockstream.info/api/address/{address}",
+		f"https://mempool.space/api/address/{address}",
+	]
+	last_error: Optional[Exception] = None
+	for url in urls:
+		try:
+			response = await client.get(url)
+			if response.status_code == 429:
+				raise httpx.HTTPStatusError("429", request=response.request, response=response)
+			response.raise_for_status()
+			data = response.json()
+			chain = data.get("chain_stats") or {}
+			mempool = data.get("mempool_stats") or {}
+			tx_count = int(chain.get("tx_count") or 0) + int(mempool.get("tx_count") or 0)
+			sats = int(chain.get("funded_txo_sum") or 0) - int(chain.get("spent_txo_sum") or 0)
+			sats += int(mempool.get("funded_txo_sum") or 0) - int(mempool.get("spent_txo_sum") or 0)
+			logger.info(f"✅ Bitcoin check: {address} - {tx_count} txns")
+			return TransactionInfo(
+				network="bitcoin",
+				has_transactions=tx_count > 0,
+				transaction_count=tx_count,
+				balance=str(sats / 1e8),
+			)
+		except Exception as e:
+			last_error = e
+			logger.warning(f"Bitcoin lookup via {url} failed: {e}")
+	logger.error(f"❌ Error checking Bitcoin: {last_error}")
+	return None
+
 
 @app.post("/check-transactions", response_model=CheckTransactionsResponse)
 async def check_transactions(req: CheckTransactionsRequest):
-	"""Check transactions for addresses on all 3 networks"""
+	"""Check balances and transaction history on Ethereum, Tron, Bitcoin, and TON."""
 	result = CheckTransactionsResponse()
-	
-	async with httpx.AsyncClient(timeout=10.0) as client:
-		# Check Ethereum
-		if req.ethereum_address:
-			try:
-				etherscan_api_key = "YourApiKeyToken"  # Can be from env var
-				response = await client.get(
-					f"https://api.etherscan.io/api?module=account&action=txlist&address={req.ethereum_address}&startblock=0&endblock=99999999&page=1&offset=10&sort=desc&apikey={etherscan_api_key}"
-				)
-				data = response.json()
-				tx_count = 0
-				transactions = []
-				if data.get("status") == "1" and data.get("result"):
-					tx_count = len(data["result"])
-					transactions = data["result"][:10]
-				
-				# Get balance
-				balance_response = await client.get(
-					f"https://api.etherscan.io/api?module=account&action=balance&address={req.ethereum_address}&tag=latest&apikey={etherscan_api_key}"
-				)
-				balance_data = balance_response.json()
-				balance = "0"
-				if balance_data.get("status") == "1":
-					balance = str(int(balance_data.get("result", 0)) / 1e18)
-				
-				result.ethereum = TransactionInfo(
-					network="ethereum",
-					has_transactions=tx_count > 0,
-					transaction_count=tx_count,
-					balance=balance,
-					recent_transactions=transactions
-				)
-				logger.info(f"✅ Ethereum check: {req.ethereum_address} - {tx_count} txns")
-			except Exception as e:
-				logger.error(f"❌ Error checking Ethereum: {e}")
-		
-		# Check Tron
-		if req.tron_address:
-			try:
-				response = await client.get(f"https://apilist.tronscanapi.com/api/account?address={req.tron_address}")
-				data = response.json()
-				tx_count = data.get("trc20token_balances", [])
-				has_txns = data.get("totalTransactionCount", 0) > 0
-				balance = str(data.get("balance", 0) / 1e6) if data.get("balance") else "0"
-				
-				# Get recent transactions
-				tx_response = await client.get(f"https://apilist.tronscanapi.com/api/transaction?address={req.tron_address}&limit=10")
-				tx_data = tx_response.json()
-				transactions = tx_data.get("data", [])[:10] if tx_data.get("data") else []
-				
-				result.tron = TransactionInfo(
-					network="tron",
-					has_transactions=has_txns,
-					transaction_count=data.get("totalTransactionCount", 0),
-					balance=balance,
-					recent_transactions=transactions
-				)
-				logger.info(f"✅ Tron check: {req.tron_address} - {result.tron.transaction_count} txns")
-			except Exception as e:
-				logger.error(f"❌ Error checking Tron: {e}")
-		
-		# Check Bitcoin
-		if req.bitcoin_address:
-			try:
-				response = await client.get(f"https://blockstream.info/api/address/{req.bitcoin_address}")
-				data = response.json()
-				tx_count = data.get("chain_stats", {}).get("tx_count", 0) + data.get("mempool_stats", {}).get("tx_count", 0)
-				balance = str(data.get("chain_stats", {}).get("funded_txo_sum", 0) / 1e8)
-				has_txns = tx_count > 0
-				
-				# Get recent transactions
-				tx_response = await client.get(f"https://blockstream.info/api/address/{req.bitcoin_address}/txs")
-				transactions = tx_response.json()[:10] if isinstance(tx_response.json(), list) else []
-				
-				result.bitcoin = TransactionInfo(
-					network="bitcoin",
-					has_transactions=has_txns,
-					transaction_count=tx_count,
-					balance=balance,
-					recent_transactions=transactions
-				)
-				logger.info(f"✅ Bitcoin check: {req.bitcoin_address} - {tx_count} txns")
-			except Exception as e:
-				logger.error(f"❌ Error checking Bitcoin: {e}")
+
+	async def empty():
+		return None
+
+	async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
+		ethereum, tron, bitcoin = await asyncio.gather(
+			lookup_ethereum(client, req.ethereum_address) if req.ethereum_address else empty(),
+			lookup_tron(client, req.tron_address) if req.tron_address else empty(),
+			lookup_bitcoin(client, req.bitcoin_address) if req.bitcoin_address else empty(),
+		)
+		result.ethereum = ethereum
+		result.tron = tron
+		result.bitcoin = bitcoin
+
+		if req.ton_accounts:
+			checked_ton = list(await asyncio.gather(*[
+				lookup_ton_account(client, account) for account in req.ton_accounts
+			]))
+			def ton_rank(account: TonAccount) -> tuple:
+				try:
+					positive = float(account.balance or 0) > 0
+				except ValueError:
+					positive = False
+				return (not account.has_transactions, not positive)
+
+			checked_ton.sort(key=ton_rank)
+			result.ton_accounts = checked_ton
 	
 	return result
+
+
+class SearchStartRequest(BaseModel):
+	words: List[str]
+	locks: List[bool]
+	passphrase: str = ""
+	on_chain: bool = True
+
+
+def perm_count(n: int) -> int:
+	result = 1
+	for i in range(2, n + 1):
+		result *= i
+	return result
+
+
+def word_permutations(source: List[str]):
+	pool = list(source)
+	counters = [0] * len(pool)
+	yield list(pool)
+	index = 1
+	while index < len(pool):
+		if counters[index] < index:
+			if index % 2 == 0:
+				pool[0], pool[index] = pool[index], pool[0]
+			else:
+				pool[counters[index]], pool[index] = pool[index], pool[counters[index]]
+			yield list(pool)
+			counters[index] += 1
+			index = 1
+		else:
+			counters[index] = 0
+			index += 1
+
+
+def merge_ton_accounts(primary: List[dict], extra: List[dict]) -> List[dict]:
+	seen = {row.get("address") for row in primary}
+	return primary + [row for row in extra if row.get("address") not in seen]
+
+
+def account_balance_is_positive(account: dict) -> bool:
+	try:
+		return float(account.get("balance") or 0) > 0
+	except (TypeError, ValueError):
+		return False
+
+
+def account_has_transactions(account: dict) -> bool:
+	return account.get("has_transactions") is True
+
+
+def balance_is_positive(info: Optional[TransactionInfo]) -> bool:
+	if not info or not info.balance:
+		return False
+	try:
+		return float(info.balance) > 0
+	except ValueError:
+		return False
+
+
+def public_network(info: Optional[TransactionInfo]) -> Optional[dict]:
+	if not info:
+		return None
+	payload = info.model_dump()
+	payload.pop("recent_transactions", None)
+	return payload
+
+
+class SearchJob:
+	def __init__(self, job_id: str, total: int):
+		self.id = job_id
+		self.total = total
+		self.tried = 0
+		self.found = 0
+		self.current = ""
+		self.running = True
+		self.stopped = False
+		self.status_text = "Searching unlocked positions…"
+		self.recent: List[dict] = []
+		self.funded: List[dict] = []
+		self.active: List[dict] = []
+		self.clients: set[WebSocket] = set()
+		self.task: Optional[asyncio.Task] = None
+
+	def snapshot(self) -> dict:
+		return {
+			"type": "snapshot",
+			"running": self.running,
+			"tried": self.tried,
+			"total": self.total,
+			"found": self.found,
+			"current": self.current,
+			"status_text": self.status_text,
+			"recent": self.recent,
+			"funded": self.funded,
+			"active": self.active,
+		}
+
+	async def send(self, payload: dict) -> None:
+		raw = json.dumps(payload)
+		dead = []
+		for client in list(self.clients):
+			try:
+				await client.send_text(raw)
+			except Exception:
+				dead.append(client)
+		for client in dead:
+			self.clients.discard(client)
+
+
+jobs: Dict[str, SearchJob] = {}
+chain_slots = asyncio.Semaphore(4)
+
+
+def derive_quiet(words: List[str], passphrase: str) -> Optional[DeriveAllResponse]:
+	if not Mnemonic("english").check(" ".join(words)):
+		return None
+	Account.enable_unaudited_hdwallet_features()
+	try:
+		account = Account.from_mnemonic(" ".join(words), account_path="m/44'/60'/0'/0/0", passphrase=passphrase or "")
+	except Exception as e:
+		logger.error(f"❌ خطا در مشتق‌سازی: {e}")
+		return None
+	tron_addr = ""
+	bitcoin_addr = ""
+	try:
+		from eth_keys import keys
+		private_key_hex = account.key.hex() if hasattr(account.key, "hex") else str(account.key)
+		if private_key_hex.startswith("0x"):
+			private_key_hex = private_key_hex[2:]
+		private_key = keys.PrivateKey(bytes.fromhex(private_key_hex))
+		uncompressed = private_key.public_key.to_bytes()
+		if uncompressed and uncompressed[0] == 0x04:
+			uncompressed = uncompressed[1:]
+		tron_addr = derive_tron_address(uncompressed)
+		bitcoin_addr = derive_bitcoin_address(private_key.public_key.to_compressed_bytes())
+	except Exception as e:
+		logger.warning(f"Could not derive Tron/Bitcoin addresses: {e}")
+	return DeriveAllResponse(
+		valid_mnemonic=True,
+		ethereum=account.address,
+		tron=tron_addr or None,
+		bitcoin=bitcoin_addr or None,
+		ton_accounts=[TonAccount(**row) for row in derive_ton_accounts(words, passphrase, include_native=False, include_bip39=True)],
+		message=None,
+	)
+
+
+async def watch_chain(job: SearchJob, item: dict) -> None:
+	if job.stopped:
+		return
+	async with chain_slots:
+		if job.stopped:
+			return
+		checked = await check_transactions(CheckTransactionsRequest(
+			ethereum_address=item.get("ethereum"),
+			tron_address=item.get("tron"),
+			bitcoin_address=item.get("bitcoin"),
+			ton_accounts=[TonAccount(**row) for row in item.get("ton_accounts") or []],
+		))
+	item["networks"] = {
+		"ethereum": public_network(checked.ethereum),
+		"tron": public_network(checked.tron),
+		"bitcoin": public_network(checked.bitcoin),
+	}
+	item["ton_accounts"] = [account.model_dump() for account in checked.ton_accounts]
+	for recent in job.recent:
+		if recent.get("seq") == item.get("seq"):
+			recent["networks"] = item["networks"]
+			recent["ton_accounts"] = item["ton_accounts"]
+	funded = (
+		balance_is_positive(checked.ethereum)
+		or balance_is_positive(checked.tron)
+		or balance_is_positive(checked.bitcoin)
+		or any(account_balance_is_positive(account) for account in item["ton_accounts"])
+	)
+	active = (
+		bool(checked.ethereum and checked.ethereum.has_transactions)
+		or bool(checked.tron and checked.tron.has_transactions)
+		or bool(checked.bitcoin and checked.bitcoin.has_transactions)
+		or any(account_has_transactions(account) for account in item["ton_accounts"])
+	)
+	if funded:
+		job.funded = [item] + [row for row in job.funded if row.get("seq") != item.get("seq")]
+		await job.send({"type": "funded", "result": item})
+		logger.info(f"💰 funded wallet seq={item.get('seq')} eth={item.get('ethereum')}")
+	if active:
+		job.active = [item] + [row for row in job.active if row.get("seq") != item.get("seq")]
+		await job.send({"type": "active", "result": item})
+		logger.info(f"↪ activity seq={item.get('seq')}")
+
+
+async def run_search(job: SearchJob, fixed: List[Optional[str]], pool: List[str], passphrase: str, on_chain: bool) -> None:
+	last_push = 0.0
+	entered: List[str] = []
+	cursor = 0
+	for value in fixed:
+		if value is None:
+			entered.append(pool[cursor])
+			cursor += 1
+		else:
+			entered.append(value)
+	entered_key = tuple(entered)
+	native_rows = derive_ton_accounts(entered, passphrase, include_native=True, include_bip39=False)
+	try:
+		if native_rows and not Mnemonic("english").check(" ".join(entered)):
+			job.found += 1
+			item = {
+				"seq": job.found,
+				"order": list(entered),
+				"address": "",
+				"ethereum": "",
+				"tron": "",
+				"bitcoin": "",
+				"ton_accounts": native_rows,
+			}
+			job.recent = [item] + job.recent[:99]
+			job.status_text = f"Running · 0 of {job.total:,} · {job.found} valid"
+			await job.send({"type": "valid", "result": item})
+			if on_chain:
+				asyncio.create_task(watch_chain(job, item))
+		for perm in word_permutations(pool):
+			if job.stopped:
+				break
+			order = list(fixed)
+			cursor = 0
+			for index, value in enumerate(order):
+				if value is None:
+					order[index] = perm[cursor]
+					cursor += 1
+			job.tried += 1
+			job.current = " ".join(order)
+			derived = derive_quiet(order, passphrase)
+			if derived and derived.valid_mnemonic:
+				job.found += 1
+				ton_accounts = [account.model_dump() for account in derived.ton_accounts]
+				if tuple(order) == entered_key:
+					ton_accounts = merge_ton_accounts(ton_accounts, native_rows)
+				item = {
+					"seq": job.found,
+					"order": order,
+					"address": derived.ethereum or "",
+					"ethereum": derived.ethereum or "",
+					"tron": derived.tron or "",
+					"bitcoin": derived.bitcoin or "",
+					"ton_accounts": ton_accounts,
+				}
+				job.recent = [item] + job.recent[:99]
+				job.status_text = f"Running · {job.tried:,} of {job.total:,} · {job.found} valid"
+				await job.send({"type": "valid", "result": item})
+				await job.send(job.progress_payload())
+				if on_chain and (item["ethereum"] or item["tron"] or item["bitcoin"] or item["ton_accounts"]):
+					asyncio.create_task(watch_chain(job, item))
+			now = time.monotonic()
+			if now - last_push >= 0.25:
+				last_push = now
+				job.status_text = f"Running · {job.tried:,} of {job.total:,} · {job.found} valid"
+				await job.send(job.progress_payload())
+				if job.tried % 5000 == 0:
+					logger.info(job.status_text)
+				await asyncio.sleep(0)
+		job.running = False
+		if job.stopped:
+			job.status_text = f"Stopped after {job.tried:,} checks. {job.found} valid result{'s' if job.found != 1 else ''}."
+		elif job.found == 0:
+			job.status_text = "No valid order in this search."
+		else:
+			job.status_text = f"Finished. {job.found} valid result{'s' if job.found != 1 else ''} from {job.tried:,} checks."
+		logger.info(job.status_text)
+		await job.send({"type": "done", "running": False, "status_text": job.status_text, "tried": job.tried, "total": job.total, "found": job.found})
+	except Exception as e:
+		job.running = False
+		job.status_text = f"Search stopped: {e}"
+		logger.error(job.status_text)
+		await job.send({"type": "done", "running": False, "status_text": job.status_text, "tried": job.tried, "total": job.total, "found": job.found})
+
+
+SearchJob.progress_payload = lambda self: {
+	"type": "progress",
+	"running": self.running,
+	"tried": self.tried,
+	"total": self.total,
+	"found": self.found,
+	"current": self.current,
+	"status_text": self.status_text,
+}
+
+
+@app.post("/search/start")
+async def search_start(req: SearchStartRequest):
+	words = [word.strip().lower() for word in req.words]
+	locks = list(req.locks)
+	if len(locks) < len(words):
+		locks.extend([False] * (len(words) - len(locks)))
+	locks = locks[:len(words)]
+	if any(not word for word in words):
+		return {"error": "Fill every slot before searching."}
+	fixed: List[Optional[str]] = [words[i] if locks[i] else None for i in range(len(words))]
+	pool = [words[i] for i in range(len(words)) if not locks[i]]
+	total = perm_count(len(pool))
+	job_id = uuid.uuid4().hex
+	job = SearchJob(job_id, total)
+	jobs[job_id] = job
+	job.task = asyncio.create_task(run_search(job, fixed, pool, req.passphrase or "", req.on_chain))
+	logger.info(f"▶ search {job_id} started · {total:,} orders")
+	return {"job_id": job_id, "total": total}
+
+
+@app.post("/search/{job_id}/stop")
+async def search_stop(job_id: str):
+	job = jobs.get(job_id)
+	if not job:
+		return {"ok": False}
+	job.stopped = True
+	logger.info(f"⏹ search {job_id} stop requested at {job.tried:,}")
+	return {"ok": True}
+
+
+@app.websocket("/ws/search/{job_id}")
+async def search_socket(websocket: WebSocket, job_id: str):
+	await websocket.accept()
+	job = jobs.get(job_id)
+	if not job:
+		await websocket.send_json({"type": "done", "running": False, "status_text": "Search is not running."})
+		await websocket.close()
+		return
+	job.clients.add(websocket)
+	await websocket.send_json(job.snapshot())
+	try:
+		while True:
+			await websocket.receive_text()
+	except WebSocketDisconnect:
+		job.clients.discard(websocket)
