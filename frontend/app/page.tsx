@@ -9,6 +9,7 @@ type DeriveResult = {
   ethereum?: string;
   tron?: string;
   bitcoin?: string;
+  bitcoinAccounts?: TonAccount[];
   tonAccounts?: TonAccount[];
   message?: string;
 };
@@ -23,6 +24,7 @@ type NetworkStatus = {
   ethereum: NetworkLink;
   tron: NetworkLink;
   bitcoin: NetworkLink;
+  bnb: NetworkLink;
   ton: NetworkLink;
 };
 
@@ -51,8 +53,10 @@ type ValidResult = {
   ethereum?: string;
   tron?: string;
   bitcoin?: string;
+  bitcoin_accounts?: TonAccount[];
   networks?: {
     ethereum?: NetworkTransactionInfo;
+    bnb?: NetworkTransactionInfo;
     tron?: NetworkTransactionInfo;
     bitcoin?: NetworkTransactionInfo;
   };
@@ -68,8 +72,10 @@ function resultKey(result: Pick<ValidResult, "order" | "ethereum" | "tron" | "bi
 
 function isFunded(result: ValidResult): boolean {
   return hasPositiveBalance(result.networks?.ethereum)
+    || hasPositiveBalance(result.networks?.bnb)
     || hasPositiveBalance(result.networks?.tron)
     || hasPositiveBalance(result.networks?.bitcoin)
+    || (result.bitcoin_accounts || []).some(account => hasPositiveBalance(account))
     || (result.ton_accounts || []).some(account => hasPositiveBalance(account));
 }
 
@@ -77,12 +83,21 @@ function activityLines(result: ValidResult): string[] {
   const lines: string[] = [];
   const networks: [string, NetworkTransactionInfo | undefined, string, number][] = [
     ["Ethereum", result.networks?.ethereum, "ETH", 4],
-    ["Tron", result.networks?.tron, "TRX", 4],
-    ["Bitcoin", result.networks?.bitcoin, "BTC", 6]
+    ["BNB Chain", result.networks?.bnb, "BNB", 4],
+    ["Tron", result.networks?.tron, "TRX", 4]
   ];
   for (const [name, info, unit, digits] of networks) {
     if (info?.has_transactions || hasPositiveBalance(info)) {
       lines.push(`${name} ${formatAmount(info?.balance, digits)} ${unit} · ${info?.transaction_count || 0} tx`);
+    }
+  }
+  const bitcoinAccounts = result.bitcoin_accounts || [];
+  if (bitcoinAccounts.length === 0 && (result.networks?.bitcoin?.has_transactions || hasPositiveBalance(result.networks?.bitcoin))) {
+    lines.push(`Bitcoin ${formatAmount(result.networks?.bitcoin?.balance, 6)} BTC · ${result.networks?.bitcoin?.transaction_count || 0} tx`);
+  }
+  for (const account of bitcoinAccounts) {
+    if (account.has_transactions || hasPositiveBalance(account)) {
+      lines.push(`${account.label} ${formatAmount(account.balance, 6)} BTC · ${account.transaction_count || 0} tx`);
     }
   }
   for (const account of result.ton_accounts || []) {
@@ -95,8 +110,10 @@ function activityLines(result: ValidResult): string[] {
 
 function hasActivity(result: ValidResult): boolean {
   return result.networks?.ethereum?.has_transactions === true
+    || result.networks?.bnb?.has_transactions === true
     || result.networks?.tron?.has_transactions === true
     || result.networks?.bitcoin?.has_transactions === true
+    || (result.bitcoin_accounts || []).some(account => account.has_transactions === true)
     || (result.ton_accounts || []).some(account => account.has_transactions === true);
 }
 
@@ -168,6 +185,7 @@ async function tryDerive(words: string[], passphrase: string): Promise<DeriveRes
         ethereum: data.ethereum || "",
         tron: data.tron || "",
         bitcoin: data.bitcoin || "",
+        bitcoinAccounts: data.bitcoin_accounts || [],
         tonAccounts: data.ton_accounts || [],
         message: data.message || undefined
       };
@@ -178,10 +196,12 @@ async function tryDerive(words: string[], passphrase: string): Promise<DeriveRes
   }
 }
 
-async function checkTransactions(ethereum?: string, tron?: string, bitcoin?: string, tonAccounts?: TonAccount[]): Promise<{
+async function checkTransactions(ethereum?: string, tron?: string, bitcoin?: string, tonAccounts?: TonAccount[], bitcoinAccounts?: TonAccount[]): Promise<{
   ethereum?: NetworkTransactionInfo;
+  bnb?: NetworkTransactionInfo;
   tron?: NetworkTransactionInfo;
   bitcoin?: NetworkTransactionInfo;
+  bitcoin_accounts?: TonAccount[];
   ton_accounts?: TonAccount[];
 }> {
   const backendUrl = process.env.NEXT_PUBLIC_BACKEND_URL || "http://127.0.0.1:8085";
@@ -194,6 +214,7 @@ async function checkTransactions(ethereum?: string, tron?: string, bitcoin?: str
         ethereum_address: ethereum || null,
         tron_address: tron || null,
         bitcoin_address: bitcoin || null,
+        bitcoin_accounts: (bitcoinAccounts || []).map(account => ({ label: account.label, address: account.address })),
         ton_accounts: (tonAccounts || []).map(account => ({ label: account.label, address: account.address }))
       })
     });
@@ -201,6 +222,22 @@ async function checkTransactions(ethereum?: string, tron?: string, bitcoin?: str
   } catch {
     return {};
   }
+}
+
+function withCheckedNetworks(result: ValidResult, txData: Awaited<ReturnType<typeof checkTransactions>>): ValidResult {
+  const checkedTon = new Map((txData.ton_accounts || []).map(account => [account.address, account]));
+  const checkedBitcoin = new Map((txData.bitcoin_accounts || []).map(account => [account.address, account]));
+  return {
+    ...result,
+    networks: {
+      ethereum: txData.ethereum,
+      bnb: txData.bnb,
+      tron: txData.tron,
+      bitcoin: txData.bitcoin
+    },
+    bitcoin_accounts: (result.bitcoin_accounts || []).map(account => checkedBitcoin.get(account.address) || account),
+    ton_accounts: (result.ton_accounts || []).map(account => checkedTon.get(account.address) || account)
+  };
 }
 
 export default function Page() {
@@ -219,6 +256,7 @@ export default function Page() {
   const [activeResults, setActiveResults] = useState<ValidResult[]>([]);
   const [stopFlag, setStopFlag] = useState<boolean>(false);
   const [onChainEnabled, setOnChainEnabled] = useState<boolean>(true);
+  const [randomOrder, setRandomOrder] = useState<boolean>(false);
   const [filterType, setFilterType] = useState<"all" | "withTx" | "withoutTx">("all");
   const [activeTab, setActiveTab] = useState<"balance" | "activity" | "latest">("balance");
   const [progress, setProgress] = useState<{ tried: number; total: number; found: number; current: string }>({ tried: 0, total: 0, found: 0, current: "" });
@@ -241,6 +279,7 @@ export default function Page() {
         ethereum: { network: "ethereum", ok: false, detail: "Backend unreachable" },
         tron: { network: "tron", ok: false, detail: "Backend unreachable" },
         bitcoin: { network: "bitcoin", ok: false, detail: "Backend unreachable" },
+        bnb: { network: "bnb", ok: false, detail: "Backend unreachable" },
         ton: { network: "ton", ok: false, detail: "Backend unreachable" }
       });
     } finally {
@@ -393,7 +432,7 @@ export default function Page() {
     setLocks(Array(cleaned.length).fill(false));
     setPasteText(cleaned.join(" "));
     setBusy(true);
-    setStatus("Checking this phrase on Ethereum, Tron, Bitcoin, and TON…");
+    setStatus("Checking this phrase on Ethereum, BNB Chain, Tron, Bitcoin, and TON…");
     setAddress("");
     try {
       const resp = await tryDerive(cleaned, phrasePass);
@@ -402,28 +441,23 @@ export default function Page() {
         return;
       }
       setAddress(resp.address || "");
-      const txData = await checkTransactions(resp.ethereum, resp.tron, resp.bitcoin, resp.tonAccounts);
-      const checkedTon = new Map((txData.ton_accounts || []).map(account => [account.address, account]));
-      const result: ValidResult = {
+      const txData = await checkTransactions(resp.ethereum, resp.tron, resp.bitcoin, resp.tonAccounts, resp.bitcoinAccounts);
+      const result = withCheckedNetworks({
         seq: 1,
         order: cleaned,
         address: resp.address || "",
         ethereum: resp.ethereum,
         tron: resp.tron,
         bitcoin: resp.bitcoin,
-        networks: {
-          ethereum: txData.ethereum,
-          tron: txData.tron,
-          bitcoin: txData.bitcoin
-        },
-        ton_accounts: (resp.tonAccounts || []).map(account => checkedTon.get(account.address) || account)
-      };
+        bitcoin_accounts: resp.bitcoinAccounts || [],
+        ton_accounts: resp.tonAccounts || []
+      }, txData);
       rememberChecked(result);
       const lines = activityLines(result);
       if (lines.length && isFunded(result)) setStatus(`${lines.join(" · ")}. Open With balance.`);
       else if (lines.length) setStatus(`${lines.join(" · ")}. A zero balance stays in With transaction.`);
       else if (resp.message === "TON mnemonic") setStatus("Valid TON phrase. No balance or transaction on v3, v4, or v5.");
-      else setStatus("Valid phrase. No balance or transaction on Ethereum, Tron, Bitcoin, or TON.");
+      else setStatus("Valid phrase. No balance or transaction on Ethereum, BNB Chain, Tron, Bitcoin, or TON.");
       window.setTimeout(() => document.getElementById("results")?.scrollIntoView({ behavior: "smooth", block: "start" }), 50);
     } finally {
       setBusy(false);
@@ -550,7 +584,8 @@ export default function Page() {
           words: words.map(word => word.trim().toLowerCase()),
           locks,
           passphrase,
-          on_chain: onChainEnabled
+          on_chain: onChainEnabled,
+          random_order: randomOrder
         })
       });
       const data = await response.json();
@@ -575,13 +610,8 @@ export default function Page() {
     setBalanceRefreshing(true);
     try {
       const refreshed = await Promise.all(fundedResults.map(async (result) => {
-        const txData = await checkTransactions(result.ethereum, result.tron, result.bitcoin, result.ton_accounts);
-        const checkedTon = new Map((txData.ton_accounts || []).map(account => [account.address, account]));
-        return {
-          ...result,
-          networks: txData,
-          ton_accounts: (result.ton_accounts || []).map(account => checkedTon.get(account.address) || account)
-        };
+        const txData = await checkTransactions(result.ethereum, result.tron, result.bitcoin, result.ton_accounts, result.bitcoin_accounts);
+        return withCheckedNetworks(result, txData);
       }));
       setFundedResults(refreshed);
     } finally {
@@ -594,13 +624,8 @@ export default function Page() {
     setBalanceRefreshing(true);
     try {
       const refreshed = await Promise.all(activeResults.map(async (result) => {
-        const txData = await checkTransactions(result.ethereum, result.tron, result.bitcoin, result.ton_accounts);
-        const checkedTon = new Map((txData.ton_accounts || []).map(account => [account.address, account]));
-        return {
-          ...result,
-          networks: txData,
-          ton_accounts: (result.ton_accounts || []).map(account => checkedTon.get(account.address) || account)
-        };
+        const txData = await checkTransactions(result.ethereum, result.tron, result.bitcoin, result.ton_accounts, result.bitcoin_accounts);
+        return withCheckedNetworks(result, txData);
       }));
       setActiveResults(refreshed);
     } finally {
@@ -666,6 +691,7 @@ export default function Page() {
               <div className="flex flex-wrap gap-2">
                 {([
                   ["ethereum", "Ethereum"],
+                  ["bnb", "BNB Chain"],
                   ["tron", "Tron"],
                   ["bitcoin", "Bitcoin"],
                   ["ton", "TON"]
@@ -846,10 +872,26 @@ export default function Page() {
               >
                 <span>
                   <span className="block text-sm text-zinc-100">Check balances</span>
-                  <span className="block text-xs text-zinc-500">Looks up ETH, TRX, BTC, and TON after a valid order.</span>
+                  <span className="block text-xs text-zinc-500">Looks up ETH, BNB, TRX, BTC, and TON after a valid order.</span>
                 </span>
                 <span className={`relative h-6 w-11 rounded-full transition ${onChainEnabled ? "bg-emerald-400" : "bg-zinc-700"}`}>
                   <span className={`absolute top-0.5 h-5 w-5 rounded-full bg-zinc-950 transition ${onChainEnabled ? "left-5" : "left-0.5"}`} />
+                </span>
+              </button>
+
+              <button
+                type="button"
+                role="switch"
+                aria-checked={randomOrder}
+                onClick={() => setRandomOrder(v => !v)}
+                className="mt-2 flex w-full items-center justify-between rounded-2xl border border-white/10 bg-black/30 px-3 py-3 text-left"
+              >
+                <span>
+                  <span className="block text-sm text-zinc-100">Random order</span>
+                  <span className="block text-xs text-zinc-500">Tries every possible order once, in a random sequence, until the end.</span>
+                </span>
+                <span className={`relative h-6 w-11 rounded-full transition ${randomOrder ? "bg-sky-400" : "bg-zinc-700"}`}>
+                  <span className={`absolute top-0.5 h-5 w-5 rounded-full bg-zinc-950 transition ${randomOrder ? "left-5" : "left-0.5"}`} />
                 </span>
               </button>
 
@@ -1100,8 +1142,13 @@ function ResultCard({ result, funded, active = false }: { result: ValidResult; f
       </div>
       <div className="flex flex-col gap-2">
         <NetworkLine name="Ethereum" address={result.ethereum} info={result.networks?.ethereum} unit="ETH" digits={4} />
+        <NetworkLine name="BNB Chain" address={result.ethereum} info={result.networks?.bnb} unit="BNB" digits={4} />
         <NetworkLine name="Tron" address={result.tron} info={result.networks?.tron} unit="TRX" digits={4} />
-        <NetworkLine name="Bitcoin" address={result.bitcoin} info={result.networks?.bitcoin} unit="BTC" digits={6} />
+        {(result.bitcoin_accounts || []).length > 0 ? (
+          <ChainAccounts accounts={result.bitcoin_accounts || []} unit="BTC" digits={6} />
+        ) : (
+          <NetworkLine name="Bitcoin" address={result.bitcoin} info={result.networks?.bitcoin} unit="BTC" digits={6} />
+        )}
         <TonAccounts accounts={result.ton_accounts || []} />
       </div>
     </article>
@@ -1139,6 +1186,10 @@ function CopyButton({ value, label = "Copy" }: { value: string; label?: string }
 }
 
 function TonAccounts({ accounts }: { accounts: TonAccount[] }) {
+  return <ChainAccounts accounts={accounts} unit="TON" digits={4} />;
+}
+
+function ChainAccounts({ accounts, unit, digits }: { accounts: TonAccount[]; unit: string; digits: number }) {
   const hot = accounts.filter(account => account.has_transactions || hasPositiveBalance(account));
   const quiet = accounts.filter(account => !hot.includes(account));
   const shown = hot.length > 0 ? hot : accounts;
@@ -1146,7 +1197,7 @@ function TonAccounts({ accounts }: { accounts: TonAccount[] }) {
     <>
       {shown.map(account => (
         <div key={account.address}>
-          <NetworkLine name={account.label} address={account.address} info={account.balance != null || account.has_transactions ? account : undefined} unit="TON" digits={4} />
+          <NetworkLine name={account.label} address={account.address} info={account.balance != null || account.has_transactions ? account : undefined} unit={unit} digits={digits} />
         </div>
       ))}
       {hot.length > 0 && quiet.length > 0 && (
